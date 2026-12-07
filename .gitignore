@@ -1,0 +1,31 @@
+# Local assistant / scratch directories (may contain test subscriptions, configs & logs)
+.codex/
+.gemini/
+.claude/
+
+# Build workspace & compiled outputs
+build/
+*.obj
+*.pdb
+*.ilk
+*.rsp
+*.log
+*.exe
+*.dll
+
+# Local secrets, DPAPI encrypted profiles & proxy configs
+dist/bootstrap.dat
+*.dat
+*.yaml
+*.yml
+.env
+.env.*
+!.env.example
+
+# Upstream source archives & OS/IDE files
+dist/licenses/*source*.zip
+*.zip
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
