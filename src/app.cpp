@@ -1,36 +1,17 @@
 #include "common.h"
-#include <algorithm>
-using std::min;
-using std::max;
+#include "ui_style.h"
 #include <shellapi.h>
 #include <shlobj.h>
-#include <commctrl.h>
-#include <dwmapi.h>
-#include <uxtheme.h>
-#include <objidl.h>
-#include <gdiplus.h>
 #include <thread>
 #include <sstream>
 #include <functional>
 #include <memory>
 #include <unordered_map>
 
-#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
-#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
-#endif
-#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
-#define DWMWA_WINDOW_CORNER_PREFERENCE 33
-#endif
-#ifndef DWMWA_CAPTION_COLOR
-#define DWMWA_CAPTION_COLOR 35
-#endif
-#ifndef DWMWA_TEXT_COLOR
-#define DWMWA_TEXT_COLOR 36
-#endif
-
-static HWND mainWindow{}, urlEdit{}, nodeCombo{}, foldersEdit{}, suffixEdit{}, keywordEdit{};
-static HWND btnRefresh{}, btnAddFolder{}, btnSave{}, btnInstall{}, btnRecover{}, btnLogs{}, btnRemove{};
-static HFONT uiFont{}, fontTitle{}, fontSubtitle{}, fontSection{}, fontLabel{}, fontButton{}, fontBadge{};
+static HWND mainWindow{}, nodeCombo{}, sourceList{};
+static HWND btnRefresh{}, btnSources{}, btnSave{}, btnInstall{}, btnRecover{}, btnLogs{}, btnRemove{};
+static HWND policyList{}, btnPolicyAdd{}, btnPolicyEdit{}, btnPolicyDelete{}, btnPolicyUp{}, btnPolicyDown{};
+static ui::FontSet fonts{};
 static HBRUSH brushCanvas{}, brushCard{}, brushDisabledEdit{};
 static HICON appIconBig{}, appIconSmall{}, trayIcon{};
 static UINT trayMessage{}, taskbarCreatedMessage{};
@@ -38,201 +19,66 @@ static bool trayAdded{}, trayRunning{};
 static fs::path profile;
 static bool busy{};
 static bool previewMode{};
+static bool policyDragging{};
+static int policyDragIndex{-1};
+static std::vector<Settings::Policy> policies;
+static std::vector<Settings::Source> sources;
+static std::string legacySubscription;
+static std::unordered_map<HWND, std::vector<std::string>> nodeChoices;
 static std::vector<HWND> actions;
 static int currentDpi = 96;
+static int activeTab = 0;   // 0=分流策略, 1=订阅与节点, 2=服务与保护
+static int hoveredNav = -1; // -1=none, 0..2=nav items, 3=status card
+static bool trackingMouse = false;
 static std::wstring statusText;
 static std::wstring badgeText;
+static std::wstring sourceSummaryText;
 static int statusTone = 0; // 0=neutral, 1=green, 2=amber, 3=red
 
-enum {ID_REFRESH=101, ID_ADD_FOLDER, ID_SAVE, ID_INSTALL, ID_REMOVE, ID_RECOVER, ID_LOGS,
+enum {ID_REFRESH=101, ID_ADD_FOLDER, ID_SAVE, ID_INSTALL, ID_REMOVE, ID_RECOVER, ID_LOGS, ID_SOURCES,
+      ID_POLICY_ADD=301, ID_POLICY_EDIT, ID_POLICY_DELETE, ID_POLICY_UP, ID_POLICY_DOWN,
+      ID_POLICY_EDITOR_SAVE=401, ID_POLICY_EDITOR_CANCEL, ID_POLICY_EDITOR_PICK,
       ID_TRAY_OPEN=201, ID_TRAY_RESTART, ID_TRAY_RESTORE, ID_TRAY_EXIT,
       WM_TASK_DONE = WM_APP + 1, WM_TRAY = WM_APP + 2};
 
-enum class BtnKind { Primary, Success, Secondary, Tinted, Danger };
-
-struct BtnMeta {
-    BtnKind kind = BtnKind::Secondary;
-    COLORREF parentBg = RGB(243, 246, 250);
-    bool hovered = false;
-};
-
-static std::unordered_map<HWND, BtnMeta> buttonMeta;
-
-struct UiLayout {
-    RECT header{};
+struct MainLayout {
+    RECT sidebar{};
     RECT emblem{};
-    RECT cardConn{};
-    RECT urlBox{};
-    RECT cardRules{};
-    RECT foldersBox{};
-    RECT suffixBox{};
-    RECT keywordBox{};
-    RECT noticeBar{};
-    RECT statusBar{};
-    int titleX{}, titleY{}, subY{};
-    int connHeaderY{}, urlLabelY{}, nodeLabelY{};
-    int rulesHeaderY{}, foldersLabelY{}, domainLabelY{};
-    int suffixLabelX{}, keywordLabelX{};
+    RECT navRect[3]{};
+    RECT sideStatusCard{};
+    RECT content{};
+    RECT pageHeader{};
+    // Tab 0: Policies
+    RECT cardPolicies{};
+    RECT policyFrame{};
+    // Tab 1: Sources & Default Node
+    RECT cardSources{};
+    RECT sourceFrame{};
+    RECT cardDefaultNode{};
+    // Tab 2: Service & Protection
+    RECT cardStatus{};
+    RECT cardService{};
+    RECT serviceRow[4]{};
 };
 
-static UiLayout layout{};
+static MainLayout layout{};
 
-// Palette (Fluent Light)
-static constexpr COLORREF kColCanvas      = RGB(243, 246, 250);
-static constexpr COLORREF kColCard        = RGB(255, 255, 255);
-static constexpr COLORREF kColCardBorder  = RGB(226, 232, 240);
-static constexpr COLORREF kColDisabledBg  = RGB(248, 250, 252);
-static constexpr COLORREF kColTextPrimary = RGB(15, 23, 42);
-static constexpr COLORREF kColTextLabel   = RGB(51, 65, 85);
-static constexpr COLORREF kColTextMuted   = RGB(100, 116, 139);
-static constexpr COLORREF kColAccent      = RGB(37, 99, 235);
-
-static int S(int v) { return MulDiv(v, currentDpi, 96); }
-
-static Gdiplus::Color ToGdip(COLORREF c, BYTE a = 255) {
-    return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c));
-}
-
-static void AddRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
-    float d = r * 2.0f;
-    if (d > w) d = w;
-    if (d > h) d = h;
-    if (d <= 0.5f) {
-        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
-        return;
-    }
-    path.AddArc(x, y, d, d, 180.0f, 90.0f);
-    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
-    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
-    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
-    path.CloseFigure();
-}
-
-static void DrawShieldGlyph(Gdiplus::Graphics& g, float x, float y, float size, bool withStatusDot, bool running) {
-    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-
-    // Shield path
-    Gdiplus::GraphicsPath shield;
-    float cx = x + size * 0.5f;
-    float top = y + size * 0.06f;
-    float shoulderY = y + size * 0.21f;
-    float midY = y + size * 0.55f;
-    float bottom = y + size * 0.94f;
-    float left = x + size * 0.13f;
-    float right = x + size * 0.87f;
-
-    Gdiplus::PointF pts[] = {
-        {cx, top},
-        {right, shoulderY},
-        {right, midY},
-        {cx, bottom},
-        {left, midY},
-        {left, shoulderY}
-    };
-    // Build smooth shield curve
-    shield.StartFigure();
-    shield.AddLine(pts[0], pts[1]);
-    shield.AddBezier(pts[1], Gdiplus::PointF(right, y + size * 0.66f), Gdiplus::PointF(cx + size * 0.16f, y + size * 0.86f), pts[3]);
-    shield.AddBezier(pts[3], Gdiplus::PointF(cx - size * 0.16f, y + size * 0.86f), Gdiplus::PointF(left, y + size * 0.66f), pts[5]);
-    shield.AddLine(pts[5], pts[0]);
-    shield.CloseFigure();
-
-    Gdiplus::LinearGradientBrush grad(
-        Gdiplus::PointF(x, top), Gdiplus::PointF(x, bottom),
-        Gdiplus::Color(255, 59, 130, 246), Gdiplus::Color(255, 29, 78, 216));
-    g.FillPath(&grad, &shield);
-
-    Gdiplus::Pen rim(Gdiplus::Color(70, 255, 255, 255), max(1.0f, size * 0.035f));
-    g.DrawPath(&rim, &shield);
-
-    // Stylized folder icon inside shield
-    float fw = size * 0.44f;
-    float fh = size * 0.30f;
-    float fx = cx - fw * 0.5f;
-    float fy = y + size * 0.37f;
-    float tabW = fw * 0.42f;
-    float tabH = fh * 0.24f;
-    Gdiplus::GraphicsPath folder;
-    float r = max(1.0f, size * 0.045f);
-    folder.StartFigure();
-    folder.AddLine(fx + r, fy, fx + tabW - r, fy);
-    folder.AddLine(fx + tabW, fy, fx + tabW + tabH * 0.6f, fy + tabH);
-    folder.AddLine(fx + tabW + tabH * 0.6f, fy + tabH, fx + fw - r, fy + tabH);
-    folder.AddArc(fx + fw - r * 2, fy + tabH, r * 2, r * 2, 270.0f, 90.0f);
-    folder.AddArc(fx + fw - r * 2, fy + fh - r * 2, r * 2, r * 2, 0.0f, 90.0f);
-    folder.AddArc(fx, fy + fh - r * 2, r * 2, r * 2, 90.0f, 90.0f);
-    folder.AddArc(fx, fy, r * 2, r * 2, 180.0f, 90.0f);
-    folder.CloseFigure();
-
-    Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(245, 255, 255, 255));
-    g.FillPath(&whiteBrush, &folder);
-
-    if (withStatusDot) {
-        float dotD = size * 0.36f;
-        float dx = x + size - dotD - size * 0.02f;
-        float dy = y + size - dotD - size * 0.02f;
-        Gdiplus::SolidBrush halo(Gdiplus::Color(255, 255, 255, 255));
-        g.FillEllipse(&halo, dx - size * 0.05f, dy - size * 0.05f, dotD + size * 0.10f, dotD + size * 0.10f);
-        Gdiplus::SolidBrush dotBrush(running ? Gdiplus::Color(255, 16, 185, 129) : Gdiplus::Color(255, 239, 68, 68));
-        g.FillEllipse(&dotBrush, dx, dy, dotD, dotD);
-    }
-}
-
-static HICON CreateShieldIcon(int size, bool withStatusDot, bool running) {
-    Gdiplus::Bitmap bmp(size, size, PixelFormat32bppPARGB);
-    {
-        Gdiplus::Graphics g(&bmp);
-        g.Clear(Gdiplus::Color(0, 0, 0, 0));
-        DrawShieldGlyph(g, 0.0f, 0.0f, (float)size, withStatusDot, running);
-    }
-    HICON icon{};
-    bmp.GetHICON(&icon);
-    return icon;
-}
-
-static void DestroyFonts() {
-    for (HFONT* f : {&uiFont, &fontTitle, &fontSubtitle, &fontSection, &fontLabel, &fontButton, &fontBadge}) {
-        if (*f) { DeleteObject(*f); *f = nullptr; }
-    }
-}
-
-static void CreateFonts(int dpi) {
-    DestroyFonts();
-    auto mk = [dpi](int pt, int weight) {
-        return CreateFontW(-MulDiv(pt, dpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    };
-    uiFont       = mk(10, FW_NORMAL);
-    fontTitle    = mk(16, FW_SEMIBOLD);
-    fontSubtitle = mk(9,  FW_NORMAL);
-    fontSection  = mk(10, FW_SEMIBOLD);
-    fontLabel    = mk(9,  FW_SEMIBOLD);
-    fontButton   = mk(9,  FW_SEMIBOLD);
-    fontBadge    = mk(9,  FW_SEMIBOLD);
-}
+static int S(int v) { return ui::Scale(v, currentDpi); }
 
 static void ApplyFontsToControls() {
-    for (HWND h : {urlEdit, nodeCombo, foldersEdit, suffixEdit, keywordEdit}) {
-        if (h) SendMessageW(h, WM_SETFONT, (WPARAM)uiFont, TRUE);
+    for (HWND h : {nodeCombo, policyList, sourceList}) {
+        if (h) SendMessageW(h, WM_SETFONT, (WPARAM)fonts.body, TRUE);
     }
-    for (HWND h : {btnRefresh, btnAddFolder, btnSave, btnInstall, btnRecover, btnLogs, btnRemove}) {
-        if (h) SendMessageW(h, WM_SETFONT, (WPARAM)fontButton, TRUE);
+    for (HWND h : {btnRefresh, btnSources, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
+                   btnSave, btnInstall, btnRecover, btnLogs, btnRemove}) {
+        if (h) ui::UpdateButtonStyle(h, fonts.button, currentDpi);
     }
     if (nodeCombo) {
         SendMessageW(nodeCombo, CB_SETITEMHEIGHT, (WPARAM)-1, S(28));
         SendMessageW(nodeCombo, CB_SETITEMHEIGHT, 0, S(24));
     }
-}
-
-static int MeasureSingleLineHeight(HWND hwnd, HFONT font) {
-    HDC dc = GetDC(hwnd);
-    HGDIOBJ old = SelectObject(dc, font);
-    TEXTMETRICW tm{};
-    GetTextMetricsW(dc, &tm);
-    SelectObject(dc, old);
-    ReleaseDC(hwnd, dc);
-    return tm.tmHeight;
+    if (policyList) ui::SetListViewRowHeight(policyList, S(34));
+    if (sourceList) ui::SetListViewRowHeight(sourceList, S(32));
 }
 
 static void RefreshStatusBadge() {
@@ -248,7 +94,7 @@ static void RefreshStatusBadge() {
     }
     if (statusText.find(L"服务运行中") == 0 && statusText.find(L"TUN 已建立") != std::wstring::npos) {
         statusTone = 1;
-        badgeText = L"运行中 · TUN 已就绪";
+        badgeText = L"运行中 · TUN 就绪";
     } else if (statusText.find(L"等待 TUN") != std::wstring::npos || statusText.find(L"正在启动") != std::wstring::npos) {
         statusTone = 2;
         badgeText = L"启动中 · 等待 TUN";
@@ -265,370 +111,204 @@ static void SetStatusDisplay(const std::wstring& text) {
     statusText = text;
     RefreshStatusBadge();
     if (mainWindow) {
-        InvalidateRect(mainWindow, &layout.header, FALSE);
-        InvalidateRect(mainWindow, &layout.statusBar, FALSE);
+        InvalidateRect(mainWindow, &layout.sideStatusCard, FALSE);
+        if (activeTab == 2) InvalidateRect(mainWindow, &layout.cardStatus, FALSE);
     }
 }
 
+static void UpdateTabVisibility() {
+    auto show = [](std::initializer_list<HWND> list, bool vis) {
+        for (HWND h : list) if (h) ShowWindow(h, vis ? SW_SHOW : SW_HIDE);
+    };
+    show({policyList, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown}, activeTab == 0);
+    show({sourceList, btnSources, btnRefresh, nodeCombo}, activeTab == 1);
+    show({btnInstall, btnRecover, btnLogs, btnRemove}, activeTab == 2);
+}
+
+static void ResizePolicyColumns() {
+    if (!policyList) return;
+    RECT rc{}; GetClientRect(policyList, &rc);
+    int totalW = max(S(420), (int)(rc.right - rc.left) - S(4));
+    int wIdx    = S(44);
+    int wName   = S(132);
+    int wAction = S(72);
+    int wNode   = S(156);
+    int wCond   = max(S(140), totalW - wIdx - wName - wAction - wNode);
+    ListView_SetColumnWidth(policyList, 0, wIdx);
+    ListView_SetColumnWidth(policyList, 1, wName);
+    ListView_SetColumnWidth(policyList, 2, wAction);
+    ListView_SetColumnWidth(policyList, 3, wNode);
+    ListView_SetColumnWidth(policyList, 4, wCond);
+}
+
+static void ResizeSourceColumns() {
+    if (!sourceList) return;
+    RECT rc{}; GetClientRect(sourceList, &rc);
+    int totalW = max(S(380), (int)(rc.right - rc.left) - S(4));
+    int wName = S(148);
+    int wKind = S(96);
+    int wCnt  = S(72);
+    int wLoc  = max(S(140), totalW - wName - wKind - wCnt);
+    ListView_SetColumnWidth(sourceList, 0, wName);
+    ListView_SetColumnWidth(sourceList, 1, wKind);
+    ListView_SetColumnWidth(sourceList, 2, wCnt);
+    ListView_SetColumnWidth(sourceList, 3, wLoc);
+}
+
 static void UpdateLayout(int clientW, int clientH) {
-    int M = S(20);
-    int P = S(18);
-    int cardW = max(S(400), clientW - M * 2);
+    int sideW = S(196);
+    layout.sidebar = {0, 0, sideW, clientH};
+    int emblemSz = S(32);
+    layout.emblem = {S(18), S(20), S(18) + emblemSz, S(20) + emblemSz};
 
-    // Header
-    int headerH = S(56);
-    layout.header = {M, S(12), M + cardW, S(12) + headerH};
-    int emblemSize = S(38);
-    layout.emblem = {M, S(21), M + emblemSize, S(21) + emblemSize};
-    layout.titleX = layout.emblem.right + S(12);
-    layout.titleY = S(15);
-    layout.subY   = S(43);
-
-    // Card 1: Subscription & Node
-    int card1Top = layout.header.bottom + S(10);
-    int card1H = S(178);
-    layout.cardConn = {M, card1Top, M + cardW, card1Top + card1H};
-    layout.connHeaderY = card1Top + S(14);
-    layout.urlLabelY   = card1Top + S(44);
-
-    int innerX = layout.cardConn.left + P;
-    int innerW = cardW - P * 2;
-    int refreshBtnW = S(108);
-    int gap = S(10);
-    int inputH = S(34);
-    int urlBoxY = card1Top + S(67);
-    layout.urlBox = {innerX, urlBoxY, innerX + innerW - refreshBtnW - gap, urlBoxY + inputH};
-
-    layout.nodeLabelY = card1Top + S(111);
-    int nodeY = card1Top + S(134);
-
-    // Footer from bottom
-    int bottomM = S(16);
-    int statusH = S(38);
-    layout.statusBar = {M, clientH - bottomM - statusH, M + cardW, clientH - bottomM};
-
-    int actionH = S(38);
-    int actionY = layout.statusBar.top - S(12) - actionH;
-
-    int noticeH = S(36);
-    layout.noticeBar = {M, actionY - S(12) - noticeH, M + cardW, actionY - S(12)};
-
-    // Card 2: Routing Rules
-    int card2Top = layout.cardConn.bottom + S(14);
-    int card2Bottom = max<int>(card2Top + S(210), (int)layout.noticeBar.top - S(12));
-    layout.cardRules = {M, card2Top, M + cardW, card2Bottom};
-    layout.rulesHeaderY = card2Top + S(14);
-    layout.foldersLabelY = card2Top + S(47);
-
-    int foldersBoxTop = card2Top + S(76);
-    int rulesBottomInner = card2Bottom - P;
-    int midBlockH = S(30); // gap + label row between folders and domain row
-    int totalEditH = max(S(110), rulesBottomInner - foldersBoxTop - midBlockH);
-    int foldersH = max(S(64), (totalEditH * 54) / 100);
-    int domainsH = max(S(56), totalEditH - foldersH);
-
-    layout.foldersBox = {innerX, foldersBoxTop, innerX + innerW, foldersBoxTop + foldersH};
-    layout.domainLabelY = layout.foldersBox.bottom + S(10);
-    int domainBoxTop = layout.foldersBox.bottom + midBlockH;
-
-    int colGap = S(14);
-    int colW = (innerW - colGap) / 2;
-    layout.suffixLabelX  = innerX;
-    layout.keywordLabelX = innerX + colW + colGap;
-    layout.suffixBox  = {innerX, domainBoxTop, innerX + colW, domainBoxTop + domainsH};
-    layout.keywordBox = {innerX + colW + colGap, domainBoxTop, innerX + innerW, domainBoxTop + domainsH};
-
-    if (!urlEdit) return;
-
-    int singleTextH = MeasureSingleLineHeight(urlEdit, uiFont);
-    int urlPadX = S(10);
-    int urlInnerY = layout.urlBox.top + max(S(4), (inputH - singleTextH) / 2);
-    int urlInnerH = min(inputH - S(6), singleTextH + S(2));
-
-    int multiPadX = S(9);
-    int multiPadY = S(7);
-
-    int addBtnW = S(126);
-    int addBtnH = S(28);
-    int addBtnX = innerX + innerW - addBtnW;
-    int addBtnY = card2Top + S(41);
-
-    int wSave = S(118), wInstall = S(118), wRecover = S(102), wLogs = S(124), wRemove = S(176);
-    int btnGap = S(10);
-    // Shrink gently if window is very narrow
-    int neededW = wSave + wInstall + wRecover + wLogs + wRemove + btnGap * 5;
-    if (neededW > cardW) {
-        double ratio = (double)(cardW - btnGap * 5) / (double)(wSave + wInstall + wRecover + wLogs + wRemove);
-        wSave    = (int)(wSave * ratio);
-        wInstall = (int)(wInstall * ratio);
-        wRecover = (int)(wRecover * ratio);
-        wLogs    = (int)(wLogs * ratio);
-        wRemove  = (int)(wRemove * ratio);
+    int navX = S(12), navW = sideW - S(24), navH = S(40), navY = S(78), navGap = S(6);
+    for (int i = 0; i < 3; ++i) {
+        layout.navRect[i] = {navX, navY + i * (navH + navGap), navX + navW, navY + i * (navH + navGap) + navH};
     }
 
-    HDWP hdwp = BeginDeferWindowPos(12);
+    int saveH = S(38);
+    int saveY = clientH - S(18) - saveH;
+    int statusCardH = S(54);
+    layout.sideStatusCard = {navX, saveY - S(10) - statusCardH, navX + navW, saveY - S(10)};
+
+    int M = S(22);
+    layout.content = {sideW, 0, clientW, clientH};
+    int contentX = sideW + M;
+    int contentW = max(S(460), clientW - sideW - M * 2);
+    layout.pageHeader = {contentX, S(18), contentX + contentW, S(72)};
+
+    int bodyTop = layout.pageHeader.bottom + S(12);
+    int bodyBottom = clientH - S(20);
+    int P = S(18);
+
+    // Tab 0: Policies
+    layout.cardPolicies = {contentX, bodyTop, contentX + contentW, bodyBottom};
+    int tbH = S(32);
+    int tbY = layout.cardPolicies.top + S(15);
+    layout.policyFrame = {contentX + P, tbY + tbH + S(12), contentX + contentW - P, layout.cardPolicies.bottom - P};
+
+    // Tab 1: Sources & Default Node
+    int cardNodeH = S(116);
+    int cardGap = S(14);
+    layout.cardDefaultNode = {contentX, bodyBottom - cardNodeH, contentX + contentW, bodyBottom};
+    layout.cardSources = {contentX, bodyTop, contentX + contentW, max<int>(bodyTop + S(160), layout.cardDefaultNode.top - cardGap)};
+    layout.sourceFrame = {contentX + P, layout.cardSources.top + S(54), contentX + contentW - P, layout.cardSources.bottom - P};
+
+    // Tab 2: Service & Protection
+    int cardStatusH = S(120);
+    layout.cardStatus = {contentX, bodyTop, contentX + contentW, bodyTop + cardStatusH};
+    int cardSvcTop = layout.cardStatus.bottom + cardGap;
+    int rowH = S(64);
+    int cardSvcH = S(48) + rowH * 4 + S(12);
+    layout.cardService = {contentX, cardSvcTop, contentX + contentW, min<int>(bodyBottom, cardSvcTop + cardSvcH)};
+    int innerSvcH = max(S(180), (int)(layout.cardService.bottom - layout.cardService.top) - S(56));
+    int actualRowH = innerSvcH / 4;
+    for (int i = 0; i < 4; ++i) {
+        int ry = layout.cardService.top + S(46) + i * actualRowH;
+        layout.serviceRow[i] = {contentX + P, ry, contentX + contentW - P, ry + actualRowH};
+    }
+
+    if (!btnSave) return;
+
+    HDWP hdwp = BeginDeferWindowPos(16);
     auto move = [&](HWND h, int x, int y, int w, int hgt) {
         if (!h) return;
         if (hdwp) hdwp = DeferWindowPos(hdwp, h, nullptr, x, y, max(1, w), max(1, hgt), SWP_NOZORDER | SWP_NOACTIVATE);
         else MoveWindow(h, x, y, max(1, w), max(1, hgt), TRUE);
     };
 
-    move(urlEdit, layout.urlBox.left + urlPadX, urlInnerY,
-         (layout.urlBox.right - layout.urlBox.left) - urlPadX * 2, urlInnerH);
-    move(btnRefresh, layout.urlBox.right + gap, urlBoxY, refreshBtnW, inputH);
-    move(nodeCombo, innerX, nodeY, innerW, S(260));
-    move(btnAddFolder, addBtnX, addBtnY, addBtnW, addBtnH);
+    // Sidebar pinned Save button
+    move(btnSave, navX, saveY, navW, saveH);
 
-    move(foldersEdit, layout.foldersBox.left + multiPadX, layout.foldersBox.top + multiPadY,
-         (layout.foldersBox.right - layout.foldersBox.left) - multiPadX * 2,
-         (layout.foldersBox.bottom - layout.foldersBox.top) - multiPadY * 2);
-    move(suffixEdit, layout.suffixBox.left + multiPadX, layout.suffixBox.top + multiPadY,
-         (layout.suffixBox.right - layout.suffixBox.left) - multiPadX * 2,
-         (layout.suffixBox.bottom - layout.suffixBox.top) - multiPadY * 2);
-    move(keywordEdit, layout.keywordBox.left + multiPadX, layout.keywordBox.top + multiPadY,
-         (layout.keywordBox.right - layout.keywordBox.left) - multiPadX * 2,
-         (layout.keywordBox.bottom - layout.keywordBox.top) - multiPadY * 2);
+    // Tab 0 controls
+    int px = contentX + P;
+    int wAdd = S(92), wBtn = S(64), btnGap = S(8);
+    move(btnPolicyAdd,    px, tbY, wAdd, tbH); px += wAdd + btnGap;
+    move(btnPolicyEdit,   px, tbY, wBtn, tbH); px += wBtn + btnGap;
+    move(btnPolicyUp,     px, tbY, wBtn, tbH); px += wBtn + btnGap;
+    move(btnPolicyDown,   px, tbY, wBtn, tbH);
+    move(btnPolicyDelete, contentX + contentW - P - wBtn, tbY, wBtn, tbH);
+    move(policyList, layout.policyFrame.left + S(2), layout.policyFrame.top + S(2),
+         (layout.policyFrame.right - layout.policyFrame.left) - S(4),
+         (layout.policyFrame.bottom - layout.policyFrame.top) - S(4));
 
-    int bx = M;
-    move(btnSave,    bx, actionY, wSave,    actionH); bx += wSave + btnGap;
-    move(btnInstall, bx, actionY, wInstall, actionH); bx += wInstall + btnGap;
-    move(btnRecover, bx, actionY, wRecover, actionH); bx += wRecover + btnGap;
-    move(btnLogs,    bx, actionY, wLogs,    actionH);
-    move(btnRemove,  M + cardW - wRemove, actionY, wRemove, actionH);
+    // Tab 1 controls
+    int srcBtnW = S(92), srcBtnH = S(30);
+    int srcBtnY = layout.cardSources.top + S(13);
+    move(btnRefresh, contentX + contentW - P - srcBtnW, srcBtnY, srcBtnW, srcBtnH);
+    move(btnSources, contentX + contentW - P - srcBtnW * 2 - S(8), srcBtnY, srcBtnW, srcBtnH);
+    move(sourceList, layout.sourceFrame.left + S(2), layout.sourceFrame.top + S(2),
+         (layout.sourceFrame.right - layout.sourceFrame.left) - S(4),
+         (layout.sourceFrame.bottom - layout.sourceFrame.top) - S(4));
+    move(nodeCombo, contentX + P, layout.cardDefaultNode.top + S(66), contentW - P * 2, S(260));
+
+    // Tab 2 controls
+    int svcBtnW = S(138), svcBtnH = S(34);
+    int dangerBtnW = S(168);
+    auto placeRowBtn = [&](int idx, HWND btn, int bw) {
+        RECT r = layout.serviceRow[idx];
+        int by = r.top + ((r.bottom - r.top) - svcBtnH) / 2;
+        move(btn, r.right - bw, by, bw, svcBtnH);
+    };
+    placeRowBtn(0, btnInstall, svcBtnW);
+    placeRowBtn(1, btnRecover, svcBtnW);
+    placeRowBtn(2, btnLogs,    svcBtnW);
+    placeRowBtn(3, btnRemove,  dangerBtnW);
 
     if (hdwp) EndDeferWindowPos(hdwp);
+    ResizePolicyColumns();
+    ResizeSourceColumns();
     InvalidateRect(mainWindow, nullptr, FALSE);
 }
 
-static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    auto it = buttonMeta.find(hwnd);
-    switch (msg) {
-    case WM_MOUSEMOVE:
-        if (it != buttonMeta.end() && !it->second.hovered) {
-            it->second.hovered = true;
-            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
-            TrackMouseEvent(&tme);
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        break;
-    case WM_MOUSELEAVE:
-        if (it != buttonMeta.end() && it->second.hovered) {
-            it->second.hovered = false;
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        break;
-    case WM_SETCURSOR:
-        if (IsWindowEnabled(hwnd)) {
-            SetCursor(LoadCursorW(nullptr, IDC_HAND));
-            return TRUE;
-        }
-        break;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_NCDESTROY:
-        RemoveWindowSubclass(hwnd, ButtonSubclassProc, 1);
-        break;
-    }
-    return DefSubclassProc(hwnd, msg, wp, lp);
+static void SelectTab(int tab) {
+    if (tab < 0 || tab > 2 || tab == activeTab) return;
+    activeTab = tab;
+    UpdateTabVisibility();
+    RECT rc{}; GetClientRect(mainWindow, &rc);
+    UpdateLayout(rc.right - rc.left, rc.bottom - rc.top);
 }
 
-static void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
-    HWND hwnd = dis->hwndItem;
-    RECT rc = dis->rcItem;
-    int w = rc.right - rc.left;
-    int h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0) return;
+static void DrawNavIcon(Gdiplus::Graphics& g, int index, float x, float y, float sz, COLORREF col) {
+    Gdiplus::Pen pen(ui::ToGdip(col), max(1.4f, sz * 0.11f));
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    Gdiplus::SolidBrush brush(ui::ToGdip(col));
 
-    BtnMeta meta{};
-    if (auto it = buttonMeta.find(hwnd); it != buttonMeta.end()) meta = it->second;
-
-    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-    bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
-    bool focused  = (dis->itemState & ODS_FOCUS) != 0 && (dis->itemState & ODS_NOFOCUSRECT) == 0;
-    bool hovered  = meta.hovered && !disabled;
-
-    COLORREF fill{}, border{}, text{};
-    switch (meta.kind) {
-    case BtnKind::Primary:
-        if (disabled)     { fill = RGB(219, 234, 254); border = RGB(191, 219, 254); text = RGB(59, 130, 246); }
-        else if (pressed) { fill = RGB(30, 64, 175);   border = RGB(30, 64, 175);   text = RGB(255, 255, 255); }
-        else if (hovered) { fill = RGB(29, 78, 216);   border = RGB(29, 78, 216);   text = RGB(255, 255, 255); }
-        else              { fill = RGB(37, 99, 235);   border = RGB(37, 99, 235);   text = RGB(255, 255, 255); }
-        break;
-    case BtnKind::Success:
-        if (disabled)     { fill = RGB(209, 250, 229); border = RGB(167, 243, 208); text = RGB(16, 155, 110); }
-        else if (pressed) { fill = RGB(6, 95, 70);     border = RGB(6, 95, 70);     text = RGB(255, 255, 255); }
-        else if (hovered) { fill = RGB(4, 120, 87);    border = RGB(4, 120, 87);    text = RGB(255, 255, 255); }
-        else              { fill = RGB(5, 150, 105);   border = RGB(5, 150, 105);   text = RGB(255, 255, 255); }
-        break;
-    case BtnKind::Tinted:
-        if (disabled)     { fill = RGB(241, 245, 249); border = RGB(226, 232, 240); text = RGB(148, 163, 184); }
-        else if (pressed) { fill = RGB(191, 219, 254); border = RGB(147, 197, 253); text = RGB(30, 64, 175); }
-        else if (hovered) { fill = RGB(219, 234, 254); border = RGB(147, 197, 253); text = RGB(29, 78, 216); }
-        else              { fill = RGB(239, 246, 255); border = RGB(191, 219, 254); text = RGB(29, 78, 216); }
-        break;
-    case BtnKind::Danger:
-        if (disabled)     { fill = RGB(254, 242, 242); border = RGB(254, 202, 202); text = RGB(248, 113, 113); }
-        else if (pressed) { fill = RGB(185, 28, 28);   border = RGB(185, 28, 28);   text = RGB(255, 255, 255); }
-        else if (hovered) { fill = RGB(220, 38, 38);   border = RGB(220, 38, 38);   text = RGB(255, 255, 255); }
-        else              { fill = RGB(254, 242, 242); border = RGB(252, 165, 165); text = RGB(220, 38, 38); }
-        break;
-    case BtnKind::Secondary:
-    default:
-        if (disabled)     { fill = RGB(248, 250, 252); border = RGB(226, 232, 240); text = RGB(148, 163, 184); }
-        else if (pressed) { fill = RGB(241, 245, 249); border = RGB(148, 163, 184); text = RGB(15, 23, 42); }
-        else if (hovered) { fill = RGB(248, 250, 252); border = RGB(148, 163, 184); text = RGB(15, 23, 42); }
-        else              { fill = RGB(255, 255, 255); border = RGB(203, 213, 225); text = RGB(30, 41, 59); }
-        break;
-    }
-
-    HDC mem = CreateCompatibleDC(dis->hDC);
-    HBITMAP bmp = CreateCompatibleBitmap(dis->hDC, w, h);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
-
-    HBRUSH bgBrush = CreateSolidBrush(meta.parentBg);
-    RECT local{0, 0, w, h};
-    FillRect(mem, &local, bgBrush);
-    DeleteObject(bgBrush);
-
-    {
-        Gdiplus::Graphics g(mem);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-
-        float radius = (float)S(7);
-        Gdiplus::GraphicsPath path;
-        AddRoundedRect(path, 0.5f, 0.5f, (float)w - 1.5f, (float)h - 1.5f, radius);
-
-        Gdiplus::SolidBrush fillBrush(ToGdip(fill));
-        g.FillPath(&fillBrush, &path);
-
-        Gdiplus::Pen borderPen(ToGdip(border), 1.0f);
-        g.DrawPath(&borderPen, &path);
-
-        if (focused && !disabled) {
-            Gdiplus::GraphicsPath focusPath;
-            AddRoundedRect(focusPath, 2.0f, 2.0f, (float)w - 4.5f, (float)h - 4.5f, max(2.0f, radius - 1.5f));
-            Gdiplus::Pen focusPen(Gdiplus::Color(150, 37, 99, 235), 1.5f);
-            g.DrawPath(&focusPen, &focusPath);
+    if (index == 0) {
+        // Routing / sliders icon
+        float ys[3] = {y + sz * 0.22f, y + sz * 0.50f, y + sz * 0.78f};
+        float dots[3] = {x + sz * 0.34f, x + sz * 0.68f, x + sz * 0.44f};
+        for (int i = 0; i < 3; ++i) {
+            g.DrawLine(&pen, x + sz * 0.10f, ys[i], x + sz * 0.90f, ys[i]);
+            g.FillEllipse(&brush, dots[i] - sz * 0.11f, ys[i] - sz * 0.11f, sz * 0.22f, sz * 0.22f);
         }
-    }
-
-    int len = GetWindowTextLengthW(hwnd);
-    std::wstring caption(len + 1, L'\0');
-    GetWindowTextW(hwnd, caption.data(), len + 1);
-    caption.resize(len);
-
-    SetBkMode(mem, TRANSPARENT);
-    SetTextColor(mem, text);
-    HGDIOBJ oldFont = SelectObject(mem, fontButton);
-    if (pressed) OffsetRect(&local, 0, 1);
-    DrawTextW(mem, caption.c_str(), (int)caption.size(), &local, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(mem, oldFont);
-
-    BitBlt(dis->hDC, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-}
-
-static void DrawCard(Gdiplus::Graphics& g, const RECT& r) {
-    float x = (float)r.left;
-    float y = (float)r.top;
-    float w = (float)(r.right - r.left);
-    float h = (float)(r.bottom - r.top);
-    float rad = (float)S(11);
-
-    // Subtle soft drop shadow
-    Gdiplus::GraphicsPath shadow;
-    AddRoundedRect(shadow, x, y + (float)S(2), w, h, rad);
-    Gdiplus::SolidBrush shadowBrush(Gdiplus::Color(14, 15, 23, 42));
-    g.FillPath(&shadowBrush, &shadow);
-
-    // Card surface + border
-    Gdiplus::GraphicsPath card;
-    AddRoundedRect(card, x, y, w - 1.0f, h - 1.0f, rad);
-    Gdiplus::SolidBrush fill(ToGdip(kColCard));
-    g.FillPath(&fill, &card);
-    Gdiplus::Pen pen(ToGdip(kColCardBorder), 1.0f);
-    g.DrawPath(&pen, &card);
-}
-
-static void DrawInputFrame(Gdiplus::Graphics& g, const RECT& r, HWND editHwnd) {
-    bool focused = (editHwnd && GetFocus() == editHwnd);
-    bool enabled = (editHwnd && IsWindowEnabled(editHwnd));
-    float x = (float)r.left;
-    float y = (float)r.top;
-    float w = (float)(r.right - r.left);
-    float h = (float)(r.bottom - r.top);
-    float rad = (float)S(7);
-
-    if (focused && enabled) {
-        Gdiplus::GraphicsPath halo;
-        AddRoundedRect(halo, x - 2.0f, y - 2.0f, w + 3.0f, h + 3.0f, rad + 1.5f);
-        Gdiplus::Pen haloPen(Gdiplus::Color(42, 37, 99, 235), 2.5f);
-        g.DrawPath(&haloPen, &halo);
-    }
-
-    Gdiplus::GraphicsPath box;
-    AddRoundedRect(box, x, y, w - 1.0f, h - 1.0f, rad);
-    Gdiplus::SolidBrush bg(ToGdip(enabled ? kColCard : kColDisabledBg));
-    g.FillPath(&bg, &box);
-
-    Gdiplus::Pen border(
-        focused && enabled ? ToGdip(kColAccent) : ToGdip(enabled ? RGB(203, 213, 225) : RGB(226, 232, 240)),
-        focused && enabled ? 1.5f : 1.0f);
-    g.DrawPath(&border, &box);
-}
-
-static void DrawTextAt(HDC dc, HFONT font, COLORREF color, int x, int y, const std::wstring& text, int maxW = 0) {
-    HGDIOBJ old = SelectObject(dc, font);
-    SetTextColor(dc, color);
-    if (maxW > 0) {
-        RECT r{x, y, x + maxW, y + S(32)};
-        DrawTextW(dc, text.c_str(), (int)text.size(), &r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (index == 1) {
+        // Globe / subscription icon
+        float pad = sz * 0.10f;
+        float d = sz - pad * 2.0f;
+        g.DrawEllipse(&pen, x + pad, y + pad, d, d);
+        g.DrawEllipse(&pen, x + sz * 0.30f, y + pad, sz * 0.40f, d);
+        g.DrawLine(&pen, x + pad, y + sz * 0.50f, x + sz - pad, y + sz * 0.50f);
     } else {
-        TextOutW(dc, x, y, text.c_str(), (int)text.size());
-    }
-    SelectObject(dc, old);
-}
-
-static void DrawLabelWithHint(HDC dc, int x, int y, const std::wstring& label, const std::wstring& hint, int maxW) {
-    HGDIOBJ old = SelectObject(dc, fontLabel);
-    SIZE sz{};
-    GetTextExtentPoint32W(dc, label.c_str(), (int)label.size(), &sz);
-    SetTextColor(dc, kColTextLabel);
-    TextOutW(dc, x, y, label.c_str(), (int)label.size());
-
-    int hintX = x + sz.cx + S(8);
-    int remW = maxW - (hintX - x);
-    if (!hint.empty() && remW > S(30)) {
-        SelectObject(dc, fontSubtitle);
-        SetTextColor(dc, kColTextMuted);
-        RECT r{hintX, y + S(1), hintX + remW, y + S(24)};
-        DrawTextW(dc, hint.c_str(), (int)hint.size(), &r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-    SelectObject(dc, old);
-}
-
-static void DrawSectionTitle(HDC dc, Gdiplus::Graphics& g, int x, int y, const std::wstring& title) {
-    Gdiplus::GraphicsPath pill;
-    AddRoundedRect(pill, (float)x, (float)(y + S(2)), (float)S(4), (float)S(15), (float)S(2));
-    Gdiplus::SolidBrush accent(ToGdip(kColAccent));
-    g.FillPath(&accent, &pill);
-    DrawTextAt(dc, fontSection, kColTextPrimary, x + S(11), y, title);
-}
-
-static void GetStatusColors(int tone, COLORREF& fill, COLORREF& border, COLORREF& dot, COLORREF& text) {
-    switch (tone) {
-    case 1: // green
-        fill = RGB(236, 253, 245); border = RGB(167, 243, 208); dot = RGB(16, 185, 129); text = RGB(6, 95, 70); break;
-    case 2: // amber
-        fill = RGB(255, 251, 235); border = RGB(253, 230, 138); dot = RGB(245, 158, 11); text = RGB(146, 64, 14); break;
-    case 3: // red
-        fill = RGB(254, 242, 242); border = RGB(254, 202, 202); dot = RGB(239, 68, 68);  text = RGB(153, 27, 27); break;
-    default: // neutral
-        fill = RGB(241, 245, 249); border = RGB(203, 213, 225); dot = RGB(100, 116, 139); text = RGB(71, 85, 105); break;
+        // Shield check icon
+        float cx = x + sz * 0.50f;
+        Gdiplus::GraphicsPath sp;
+        sp.StartFigure();
+        sp.AddLine(cx, y + sz * 0.10f, x + sz * 0.86f, y + sz * 0.24f);
+        sp.AddBezier(Gdiplus::PointF(x + sz * 0.86f, y + sz * 0.24f),
+                     Gdiplus::PointF(x + sz * 0.86f, y + sz * 0.64f),
+                     Gdiplus::PointF(cx + sz * 0.14f, y + sz * 0.84f),
+                     Gdiplus::PointF(cx, y + sz * 0.92f));
+        sp.AddBezier(Gdiplus::PointF(cx, y + sz * 0.92f),
+                     Gdiplus::PointF(cx - sz * 0.14f, y + sz * 0.84f),
+                     Gdiplus::PointF(x + sz * 0.14f, y + sz * 0.64f),
+                     Gdiplus::PointF(x + sz * 0.14f, y + sz * 0.24f));
+        sp.CloseFigure();
+        g.DrawPath(&pen, &sp);
+        g.DrawLine(&pen, x + sz * 0.33f, y + sz * 0.51f, x + sz * 0.46f, y + sz * 0.64f);
+        g.DrawLine(&pen, x + sz * 0.46f, y + sz * 0.64f, x + sz * 0.68f, y + sz * 0.40f);
     }
 }
 
@@ -653,131 +333,169 @@ static void PaintMainWindow(HWND hwnd) {
         g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        // Header vector emblem
-        DrawShieldGlyph(g, (float)layout.emblem.left, (float)layout.emblem.top,
-                        (float)(layout.emblem.right - layout.emblem.left), false, false);
+        // Sidebar background & right divider
+        Gdiplus::SolidBrush sideBg(ui::ToGdip(ui::kSidebar));
+        g.FillRectangle(&sideBg, 0, 0, (int)layout.sidebar.right, h);
+        Gdiplus::Pen sideLine(ui::ToGdip(ui::kBorder), 1.0f);
+        g.DrawLine(&sideLine, (float)layout.sidebar.right - 0.5f, 0.0f, (float)layout.sidebar.right - 0.5f, (float)h);
 
-        // Header title & subtitle
-        DrawTextAt(mem, fontTitle, kColTextPrimary, layout.titleX, layout.titleY, L"FolderProxy");
-        DrawTextAt(mem, fontSubtitle, kColTextMuted, layout.titleX, layout.subY,
-                   L"目录递归分流 · 域名规则 · 后台自启 · 严格断网保护",
-                   max<int>(S(160), (int)(layout.header.right - layout.titleX) - S(190)));
+        // Brand emblem & title
+        ui::DrawShieldGlyph(g, (float)layout.emblem.left, (float)layout.emblem.top,
+                            (float)(layout.emblem.right - layout.emblem.left), false, false);
+        ui::DrawTextAt(mem, fonts.title, ui::kTextPrimary, layout.emblem.right + S(10), S(17), L"FolderProxy", currentDpi);
+        ui::DrawTextAt(mem, fonts.badge, ui::kTextMuted, layout.emblem.right + S(10), S(40), L"目录分流代理", currentDpi);
 
-        // Top-right status pill badge
-        COLORREF bFill{}, bBorder{}, bDot{}, bText{};
-        GetStatusColors(statusTone, bFill, bBorder, bDot, bText);
-        HGDIOBJ oldF = SelectObject(mem, fontBadge);
-        SIZE bsz{};
-        GetTextExtentPoint32W(mem, badgeText.c_str(), (int)badgeText.size(), &bsz);
-        SelectObject(mem, oldF);
-
-        int pillH = S(30);
-        int pillW = bsz.cx + S(38);
-        int pillX = layout.header.right - pillW;
-        int pillY = layout.header.top + (layout.header.bottom - layout.header.top - pillH) / 2;
-
-        Gdiplus::GraphicsPath pill;
-        AddRoundedRect(pill, (float)pillX, (float)pillY, (float)pillW - 1.0f, (float)pillH - 1.0f, (float)pillH * 0.5f);
-        Gdiplus::SolidBrush pillFill(ToGdip(bFill));
-        g.FillPath(&pillFill, &pill);
-        Gdiplus::Pen pillBorder(ToGdip(bBorder), 1.0f);
-        g.DrawPath(&pillBorder, &pill);
-
-        float dotD = (float)S(8);
-        float dotX = (float)(pillX + S(13));
-        float dotY = (float)pillY + ((float)pillH - dotD) * 0.5f;
-        Gdiplus::SolidBrush dotHalo(ToGdip(bDot, 55));
-        g.FillEllipse(&dotHalo, dotX - 2.0f, dotY - 2.0f, dotD + 4.0f, dotD + 4.0f);
-        Gdiplus::SolidBrush dotBrush(ToGdip(bDot));
-        g.FillEllipse(&dotBrush, dotX, dotY, dotD, dotD);
-
-        RECT pillTextRc{pillX + S(27), pillY, pillX + pillW - S(10), pillY + pillH};
-        HGDIOBJ oldBF = SelectObject(mem, fontBadge);
-        SetTextColor(mem, bText);
-        DrawTextW(mem, badgeText.c_str(), (int)badgeText.size(), &pillTextRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(mem, oldBF);
-
-        // Card 1: Subscription & Node
-        DrawCard(g, layout.cardConn);
-        int c1X = layout.cardConn.left + S(18);
-        int c1W = (layout.cardConn.right - layout.cardConn.left) - S(36);
-        DrawSectionTitle(mem, g, c1X, layout.connHeaderY, L"订阅与代理节点");
-        DrawLabelWithHint(mem, c1X, layout.urlLabelY, L"Clash / Mihomo 订阅", L"本地 DPAPI 加密保存", c1W);
-        DrawInputFrame(g, layout.urlBox, urlEdit);
-        DrawLabelWithHint(mem, c1X, layout.nodeLabelY, L"固定代理节点", L"连接失败不会自动切换为直连", c1W);
-
-        // Card 2: Routing Rules
-        DrawCard(g, layout.cardRules);
-        int c2X = layout.cardRules.left + S(18);
-        int c2W = (layout.cardRules.right - layout.cardRules.left) - S(36);
-        DrawSectionTitle(mem, g, c2X, layout.rulesHeaderY, L"分流代理规则");
-        DrawLabelWithHint(mem, c2X, layout.foldersLabelY, L"强制代理的文件夹", L"每行一个完整路径，包含所有子目录", c2W - S(140));
-        DrawInputFrame(g, layout.foldersBox, foldersEdit);
-
-        int colW = layout.suffixBox.right - layout.suffixBox.left;
-        DrawLabelWithHint(mem, layout.suffixLabelX, layout.domainLabelY, L"域名后缀", L"每行一个，如 anthropic.com", colW);
-        DrawLabelWithHint(mem, layout.keywordLabelX, layout.domainLabelY, L"域名关键词", L"每行一个，如 claude", colW);
-        DrawInputFrame(g, layout.suffixBox, suffixEdit);
-        DrawInputFrame(g, layout.keywordBox, keywordEdit);
-
-        // Notice info strip
-        {
-            float nx = (float)layout.noticeBar.left;
-            float ny = (float)layout.noticeBar.top;
-            float nw = (float)(layout.noticeBar.right - layout.noticeBar.left);
-            float nh = (float)(layout.noticeBar.bottom - layout.noticeBar.top);
-            Gdiplus::GraphicsPath np;
-            AddRoundedRect(np, nx, ny, nw - 1.0f, nh - 1.0f, (float)S(8));
-            Gdiplus::SolidBrush nf(Gdiplus::Color(255, 239, 246, 255));
-            g.FillPath(&nf, &np);
-            Gdiplus::Pen nb(Gdiplus::Color(255, 219, 234, 254), 1.0f);
-            g.DrawPath(&nb, &np);
-
-            // Crisp info circle icon
-            float id = (float)S(16);
-            float ix = nx + (float)S(13);
-            float iy = ny + (nh - id) * 0.5f;
-            Gdiplus::SolidBrush ib(ToGdip(kColAccent));
-            g.FillEllipse(&ib, ix, iy, id, id);
-            Gdiplus::SolidBrush iw(Gdiplus::Color(255, 255, 255, 255));
-            float cx = ix + id * 0.5f;
-            g.FillEllipse(&iw, cx - id * 0.09f, iy + id * 0.22f, id * 0.18f, id * 0.18f);
-            g.FillRectangle(&iw, cx - id * 0.08f, iy + id * 0.46f, id * 0.16f, id * 0.34f);
-
-            RECT nText{layout.noticeBar.left + S(38), layout.noticeBar.top, layout.noticeBar.right - S(12), layout.noticeBar.bottom};
-            HGDIOBJ oldNF = SelectObject(mem, fontSubtitle);
-            SetTextColor(mem, RGB(30, 64, 175));
-            std::wstring notice = L"未命中规则的流量由内核直连；内核不可用时整机暂停外网。关闭窗口后服务继续运行。";
-            DrawTextW(mem, notice.c_str(), (int)notice.size(), &nText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SelectObject(mem, oldNF);
+        // Sidebar navigation items
+        const wchar_t* navLabels[3] = {L"分流策略", L"订阅与节点", L"服务与保护"};
+        for (int i = 0; i < 3; ++i) {
+            RECT r = layout.navRect[i];
+            bool active = (activeTab == i);
+            bool hover  = (hoveredNav == i);
+            if (active || hover) {
+                Gdiplus::GraphicsPath p;
+                ui::AddRoundedRect(p, (float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top), (float)S(8));
+                Gdiplus::SolidBrush fb(ui::ToGdip(active ? ui::kAccentSoft : RGB(238, 242, 247)));
+                g.FillPath(&fb, &p);
+            }
+            if (active) {
+                Gdiplus::GraphicsPath bar;
+                ui::AddRoundedRect(bar, (float)(r.left + S(2)), (float)(r.top + S(10)), (float)S(3), (float)(r.bottom - r.top - S(20)), (float)S(2));
+                Gdiplus::SolidBrush ab(ui::ToGdip(ui::kAccent));
+                g.FillPath(&ab, &bar);
+            }
+            COLORREF iconCol = active ? ui::kAccent : ui::kTextMuted;
+            COLORREF textCol = active ? ui::kAccentDark : ui::kTextLabel;
+            float iconSz = (float)S(17);
+            DrawNavIcon(g, i, (float)(r.left + S(14)), (float)r.top + ((float)(r.bottom - r.top) - iconSz) * 0.5f, iconSz, iconCol);
+            RECT tr{r.left + S(40), r.top, r.right - S(8), r.bottom};
+            HGDIOBJ oldF = SelectObject(mem, active ? fonts.navActive : fonts.nav);
+            SetTextColor(mem, textCol);
+            DrawTextW(mem, navLabels[i], (int)wcslen(navLabels[i]), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(mem, oldF);
         }
 
-        // Bottom Status Bar
+        // Sidebar bottom live status card
+        COLORREF bFill{}, bBorder{}, bDot{}, bText{};
+        ui::GetStatusColors(statusTone, bFill, bBorder, bDot, bText);
         {
-            float sx = (float)layout.statusBar.left;
-            float sy = (float)layout.statusBar.top;
-            float sw = (float)(layout.statusBar.right - layout.statusBar.left);
-            float sh = (float)(layout.statusBar.bottom - layout.statusBar.top);
+            RECT r = layout.sideStatusCard;
             Gdiplus::GraphicsPath sp;
-            AddRoundedRect(sp, sx, sy, sw - 1.0f, sh - 1.0f, (float)S(9));
-            Gdiplus::SolidBrush sf(ToGdip(kColCard));
+            ui::AddRoundedRect(sp, (float)r.left, (float)r.top, (float)(r.right - r.left) - 1.0f, (float)(r.bottom - r.top) - 1.0f, (float)S(9));
+            Gdiplus::SolidBrush sf(ui::ToGdip(hoveredNav == 3 ? RGB(241, 245, 249) : ui::kCard));
             g.FillPath(&sf, &sp);
-            Gdiplus::Pen sb(ToGdip(kColCardBorder), 1.0f);
+            Gdiplus::Pen sb(ui::ToGdip(hoveredNav == 3 ? ui::kInputBorder : ui::kBorder), 1.0f);
             g.DrawPath(&sb, &sp);
 
             float d = (float)S(8);
-            float dx = sx + (float)S(15);
-            float dy = sy + (sh - d) * 0.5f;
-            Gdiplus::SolidBrush dHalo(ToGdip(bDot, 55));
+            float dx = (float)(r.left + S(12));
+            float dy = (float)(r.top + S(14));
+            Gdiplus::SolidBrush dHalo(ui::ToGdip(bDot, 55));
             g.FillEllipse(&dHalo, dx - 2.0f, dy - 2.0f, d + 4.0f, d + 4.0f);
-            Gdiplus::SolidBrush dFill(ToGdip(bDot));
+            Gdiplus::SolidBrush dFill(ui::ToGdip(bDot));
             g.FillEllipse(&dFill, dx, dy, d, d);
 
-            RECT stText{layout.statusBar.left + S(33), layout.statusBar.top, layout.statusBar.right - S(14), layout.statusBar.bottom};
-            HGDIOBJ oldSF = SelectObject(mem, fontSubtitle);
-            SetTextColor(mem, kColTextLabel);
-            DrawTextW(mem, statusText.c_str(), (int)statusText.size(), &stText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SelectObject(mem, oldSF);
+            ui::DrawTextAt(mem, fonts.badge, ui::kTextPrimary, r.left + S(27), r.top + S(10),
+                           badgeText, currentDpi, (r.right - r.left) - S(34));
+            ui::DrawTextAt(mem, fonts.badge, ui::kTextMuted, r.left + S(27), r.top + S(29),
+                           activeTab == 2 ? L"服务保护视图" : L"点击查看状态 →", currentDpi, (r.right - r.left) - S(34));
+        }
+
+        // Right Workspace Pages
+        int cx = layout.pageHeader.left;
+        int cw = layout.pageHeader.right - layout.pageHeader.left;
+
+        if (activeTab == 0) {
+            ui::DrawTextAt(mem, fonts.pageTitle, ui::kTextPrimary, cx, layout.pageHeader.top, L"分流策略", currentDpi);
+            ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, cx, layout.pageHeader.top + S(31),
+                           L"按顺序首条命中 · 拖动列表行可调整优先级 · 双击任意策略编辑详情", currentDpi, cw - S(110));
+
+            std::wstring cntLabel = std::to_wstring(policies.size()) + L" 条策略";
+            HGDIOBJ oldF = SelectObject(mem, fonts.badge);
+            SIZE sz{}; GetTextExtentPoint32W(mem, cntLabel.c_str(), (int)cntLabel.size(), &sz);
+            SelectObject(mem, oldF);
+            int pillW = sz.cx + S(22);
+            ui::DrawPill(mem, g, fonts.badge, layout.pageHeader.right - pillW, layout.pageHeader.top + S(6), S(26),
+                         ui::kAccentSoft, ui::kAccentBorder, ui::kAccent, ui::kAccentDark, cntLabel, currentDpi, false);
+
+            ui::DrawCard(g, layout.cardPolicies, currentDpi);
+            ui::DrawTableFrame(g, layout.policyFrame, currentDpi);
+        } else if (activeTab == 1) {
+            ui::DrawTextAt(mem, fonts.pageTitle, ui::kTextPrimary, cx, layout.pageHeader.top, L"订阅与节点", currentDpi);
+            ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, cx, layout.pageHeader.top + S(31),
+                           L"支持多订阅链接与本地节点文件，本地 DPAPI 加密存储", currentDpi, cw);
+
+            ui::DrawCard(g, layout.cardSources, currentDpi);
+            int sx = layout.cardSources.left + S(18);
+            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardSources.top + S(17), L"节点来源", currentDpi);
+            if (!sourceSummaryText.empty()) {
+                ui::DrawPill(mem, g, fonts.badge, sx + S(92), layout.cardSources.top + S(15), S(24),
+                             ui::kAccentSoft, ui::kAccentBorder, ui::kAccent, ui::kAccentDark, sourceSummaryText, currentDpi, false);
+            }
+            ui::DrawTableFrame(g, layout.sourceFrame, currentDpi);
+
+            ui::DrawCard(g, layout.cardDefaultNode, currentDpi);
+            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardDefaultNode.top + S(16), L"默认出口节点", currentDpi);
+            ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, sx, layout.cardDefaultNode.top + S(41),
+                           L"用于旧配置兼容与通用 DNS 解析；连接失败不会回退直连，每条代理策略也可另选专属节点",
+                           currentDpi, (layout.cardDefaultNode.right - layout.cardDefaultNode.left) - S(36));
+        } else {
+            ui::DrawTextAt(mem, fonts.pageTitle, ui::kTextPrimary, cx, layout.pageHeader.top, L"服务与保护", currentDpi);
+            ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, cx, layout.pageHeader.top + S(31),
+                           L"开机自动启动 Windows 服务与持久 / 启动期 WFP 断网保护", currentDpi, cw);
+
+            // Status Hero Card
+            ui::DrawCard(g, layout.cardStatus, currentDpi);
+            int sx = layout.cardStatus.left + S(18);
+            int sw = (layout.cardStatus.right - layout.cardStatus.left) - S(36);
+            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardStatus.top + S(16), L"运行状态", currentDpi);
+
+            float d = (float)S(10);
+            float dx = (float)(sx + S(2));
+            float dy = (float)(layout.cardStatus.top + S(47));
+            Gdiplus::SolidBrush halo(ui::ToGdip(bDot, 55));
+            g.FillEllipse(&halo, dx - 3.0f, dy - 3.0f, d + 6.0f, d + 6.0f);
+            Gdiplus::SolidBrush fill(ui::ToGdip(bDot));
+            g.FillEllipse(&fill, dx, dy, d, d);
+            ui::DrawTextAt(mem, fonts.label, ui::kTextPrimary, sx + S(20), layout.cardStatus.top + S(43),
+                           statusText, currentDpi, sw - S(22));
+
+            // Protection notice strip inside card
+            RECT nBar{sx, layout.cardStatus.top + S(74), sx + sw, layout.cardStatus.top + S(104)};
+            Gdiplus::GraphicsPath np;
+            ui::AddRoundedRect(np, (float)nBar.left, (float)nBar.top, (float)(nBar.right - nBar.left) - 1.0f, (float)(nBar.bottom - nBar.top) - 1.0f, (float)S(7));
+            Gdiplus::SolidBrush nf(ui::ToGdip(ui::kAccentSoft));
+            g.FillPath(&nf, &np);
+            Gdiplus::Pen nb(ui::ToGdip(RGB(219, 234, 254)), 1.0f);
+            g.DrawPath(&nb, &np);
+            RECT ntr{nBar.left + S(12), nBar.top, nBar.right - S(12), nBar.bottom};
+            HGDIOBJ oldNF = SelectObject(mem, fonts.subtitle);
+            SetTextColor(mem, RGB(30, 64, 175));
+            std::wstring notice = L"未命中规则的流量由内核直连；内核不可用时整机暂停外网。关闭窗口后服务继续运行。";
+            DrawTextW(mem, notice.c_str(), (int)notice.size(), &ntr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(mem, oldNF);
+
+            // Service Actions Card
+            ui::DrawCard(g, layout.cardService, currentDpi);
+            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardService.top + S(16), L"服务与维护", currentDpi);
+
+            struct SvcRowInfo { const wchar_t* title; const wchar_t* desc; bool danger; };
+            const SvcRowInfo rows[4] = {
+                {L"安装并启用后台服务", L"登记自动启动服务与持久 / 启动期 WFP 断网保护规则", false},
+                {L"重启代理服务",       L"重新加载最新规则与 Mihomo 内核，保护全程不中断", false},
+                {L"打开数据目录",       L"查看本地加密配置文件、运行日志与诊断输出目录", false},
+                {L"解除保护并卸载服务", L"停止代理服务、清除系统 WFP 规则并恢复普通直连", true},
+            };
+            Gdiplus::Pen divPen(ui::ToGdip(RGB(241, 245, 249)), 1.0f);
+            for (int i = 0; i < 4; ++i) {
+                RECT r = layout.serviceRow[i];
+                if (i > 0) g.DrawLine(&divPen, (float)r.left, (float)r.top, (float)r.right, (float)r.top);
+                int textW = max(S(140), (int)(r.right - r.left) - S(186));
+                int midY = r.top + (r.bottom - r.top) / 2;
+                ui::DrawTextAt(mem, fonts.label, rows[i].danger ? RGB(185, 28, 28) : ui::kTextPrimary,
+                               r.left, midY - S(18), rows[i].title, currentDpi, textW);
+                ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted,
+                               r.left, midY + S(2), rows[i].desc, currentDpi, textW);
+            }
         }
     }
 
@@ -800,37 +518,117 @@ static std::vector<std::string> Lines(HWND control) {
     }
     return out;
 }
-static std::wstring Join(const std::vector<std::string>& lines) {
-    std::wstring out; for (const auto& line : lines) { if (!out.empty()) out += L"\r\n"; out += Wide(line); } return out;
+static std::string CachedBody(const Settings& settings) {
+    return settings.sources.empty() ? ReadSecret(profile / L"subscription.dat") : MergeSources(settings.sources);
 }
-static HWND MakeEdit(HINSTANCE instance, DWORD style) {
-    HWND hwnd = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | style,
-        0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
-    SendMessageW(hwnd, WM_SETFONT, (WPARAM)uiFont, TRUE);
-    SetWindowTheme(hwnd, L"Explorer", nullptr);
-    return hwnd;
-}
-static HWND MakeButton(HINSTANCE instance, const wchar_t* caption, int id, BtnKind kind, COLORREF parentBg) {
-    HWND hwnd = CreateWindowExW(0, L"BUTTON", caption, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        0, 0, 10, 10, mainWindow, (HMENU)(INT_PTR)id, instance, nullptr);
-    SendMessageW(hwnd, WM_SETFONT, (WPARAM)fontButton, TRUE);
-    buttonMeta[hwnd] = BtnMeta{kind, parentBg, false};
-    SetWindowSubclass(hwnd, ButtonSubclassProc, 1, 0);
-    return hwnd;
-}
-static void LoadNodes(const std::string& selected) {
-    SendMessageW(nodeCombo, CB_RESETCONTENT, 0, 0);
-    if (!fs::exists(profile / L"subscription.dat")) return;
-    int choose = 0, i = 0;
-    for (const auto& name : NodeNames(ReadSecret(profile / L"subscription.dat"))) {
-        auto w = Wide(name); SendMessageW(nodeCombo, CB_ADDSTRING, 0, (LPARAM)w.c_str());
-        if (name == selected) choose = i; ++i;
+static void PopulateNodes(HWND combo, const Settings& settings, const std::string& selected) {
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    auto& choices = nodeChoices[combo]; choices.clear();
+    int choose = -1;
+    if (!settings.sources.empty() || fs::exists(profile / L"subscription.dat")) {
+        for (const auto& name : NodeNames(CachedBody(settings))) {
+            auto label = NodeLabel(settings, name);
+            int index = (int)SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+            choices.push_back(name);
+            if (name == selected || (selected.empty() && choose < 0)) choose = index;
+        }
     }
-    SendMessageW(nodeCombo, CB_SETCURSEL, choose, 0);
+    if (choose < 0 && !selected.empty()) {
+        auto label = NodeLabel(settings, selected) + L" （已不存在，请重选）";
+        choose = (int)SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)label.c_str()); choices.push_back(selected);
+        SendMessageW(combo, CB_SETITEMDATA, choose, 1);
+    }
+    SendMessageW(combo, CB_SETCURSEL, choose, 0);
+}
+static std::string ChosenNode(HWND combo) {
+    int index = (int)SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    const auto& choices = nodeChoices[combo];
+    return index >= 0 && index < (int)choices.size() ? choices[index] : "";
 }
 static Settings Gather() {
-    Settings s; s.subscription = Utf8(Text(urlEdit)); s.selected = Utf8(Text(nodeCombo));
-    s.folders = Lines(foldersEdit); s.suffixes = Lines(suffixEdit); s.keywords = Lines(keywordEdit); return s;
+    Settings s; s.subscription = legacySubscription; s.selected = ChosenNode(nodeCombo);
+    s.sources = sources; s.policies = policies; return s;
+}
+static const wchar_t* ActionLabel(const std::string& action) {
+    return action == "direct" ? L"直连" : action == "block" ? L"拦截" : L"代理";
+}
+static void SetCell(HWND table, int row, int col, const std::wstring& value) {
+    ListView_SetItemText(table, row, col, const_cast<wchar_t*>(value.c_str()));
+}
+static std::wstring Summary(const std::vector<std::string>& values) {
+    std::wstring result;
+    for (const auto& v : values) { if (!result.empty()) result += L", "; result += Wide(v); }
+    return result;
+}
+static std::wstring FormatPolicyConditions(const Settings::Policy& p) {
+    std::wstring out;
+    auto add = [&](const wchar_t* tag, const std::vector<std::string>& vals) {
+        if (vals.empty()) return;
+        if (!out.empty()) out += L"  ·  ";
+        out += tag; out += L" "; out += Summary(vals);
+    };
+    add(L"[目录]", p.folders);
+    add(L"[域名]", p.suffixes);
+    add(L"[关键词]", p.keywords);
+    add(L"[IP]", p.ips);
+    return out.empty() ? L"（无匹配条件）" : out;
+}
+static void RefreshSourceList() {
+    sourceSummaryText = std::to_wstring(sources.size()) + L" 个来源";
+    if (!sources.empty()) {
+        try { sourceSummaryText += L" · " + std::to_wstring(NodeNames(MergeSources(sources)).size()) + L" 个节点"; }
+        catch (...) {}
+    }
+    if (!sourceList) return;
+    SendMessageW(sourceList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(sourceList);
+    for (int i = 0; i < (int)sources.size(); ++i) {
+        const auto& src = sources[i];
+        auto name = Wide(src.name);
+        LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = i; item.pszText = name.data();
+        ListView_InsertItem(sourceList, &item);
+        SetCell(sourceList, i, 1, src.kind == "file" ? L"节点文件" : L"HTTPS 订阅");
+        std::wstring cnt = L"0";
+        try { cnt = std::to_wstring(NodeNames(src.body).size()); } catch (...) {}
+        SetCell(sourceList, i, 2, cnt);
+        auto loc = Wide(src.location);
+        if (src.kind == "https") {
+            auto q = loc.find(L'?'); if (q != std::wstring::npos) loc = loc.substr(0, q) + L"?***";
+        }
+        SetCell(sourceList, i, 3, loc);
+    }
+    SendMessageW(sourceList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(sourceList, nullptr, TRUE);
+    if (mainWindow && activeTab == 1) InvalidateRect(mainWindow, &layout.cardSources, FALSE);
+}
+static void RefreshPolicies(int selection = -1) {
+    SendMessageW(policyList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(policyList);
+    Settings settings; settings.sources = sources;
+    for (size_t i = 0; i < policies.size(); ++i) {
+        auto number = std::to_wstring(i + 1);
+        LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = (int)i; item.pszText = number.data();
+        ListView_InsertItem(policyList, &item);
+        const auto& p = policies[i];
+        SetCell(policyList, (int)i, 1, Wide(p.name));
+        SetCell(policyList, (int)i, 2, ActionLabel(p.action));
+        SetCell(policyList, (int)i, 3, p.action != "proxy" ? L"—" : p.node.empty() ? L"默认节点" : NodeLabel(settings, p.node));
+        SetCell(policyList, (int)i, 4, FormatPolicyConditions(p));
+    }
+    if (selection >= 0 && selection < (int)policies.size()) {
+        ListView_SetItemState(policyList, selection, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(policyList, selection, FALSE);
+    }
+    SendMessageW(policyList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(policyList, nullptr, TRUE);
+    if (mainWindow && activeTab == 0) InvalidateRect(mainWindow, &layout.pageHeader, FALSE);
+}
+static void MovePolicy(int from, int to) {
+    if (from < 0 || to < 0 || from >= (int)policies.size() || to >= (int)policies.size() || from == to) return;
+    auto item = std::move(policies[from]);
+    policies.erase(policies.begin() + from);
+    policies.insert(policies.begin() + to, std::move(item));
+    RefreshPolicies(to);
 }
 static bool Installed() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
@@ -840,11 +638,17 @@ static bool Installed() {
 }
 static void Fill() {
     auto s = ReadSettings(profile);
-    SetWindowTextW(urlEdit, Wide(s.subscription).c_str());
-    SetWindowTextW(foldersEdit, Join(s.folders).c_str());
-    SetWindowTextW(suffixEdit, Join(s.suffixes).c_str());
-    SetWindowTextW(keywordEdit, Join(s.keywords).c_str());
-    LoadNodes(s.selected);
+    legacySubscription = s.subscription;
+    if (s.sources.empty() && fs::exists(profile / L"subscription.dat")) {
+        Settings::Source source; source.id = "legacy"; source.name = Utf8(L"原有订阅"); source.kind = "https";
+        source.location = s.subscription; source.body = ReadSecret(profile / L"subscription.dat");
+        s.sources.push_back(std::move(source));
+    }
+    sources = s.sources;
+    RefreshSourceList();
+    policies = s.policies;
+    RefreshPolicies();
+    PopulateNodes(nodeCombo, s, s.selected);
 }
 static void State() {
     auto s = ServiceState();
@@ -853,7 +657,7 @@ static void State() {
     SetStatusDisplay(s);
 }
 static HICON MakeTrayIcon(bool running) {
-    return CreateShieldIcon(32, true, running);
+    return ui::CreateShieldIcon(32, true, running);
 }
 static void UpdateTray() {
     auto state = ServiceState();
@@ -895,50 +699,372 @@ static void Task(std::function<std::wstring()> work) {
         PostMessageW(mainWindow, WM_TASK_DONE, 0, (LPARAM)message.release());
     }).detach();
 }
-static void Save(const Settings& s, bool refresh) {
-    auto body = refresh ? Download(Wide(s.subscription)) : ReadSecret(profile / L"subscription.dat");
+static void Save(const Settings& s, bool refresh, bool applyService = true) {
     auto chosen = s;
+    auto body = ResolveSources(chosen, profile, refresh);
     auto names = NodeNames(body);
     if (chosen.selected.empty()) chosen.selected = names.front();
     if (std::find(names.begin(), names.end(), chosen.selected) == names.end())
         throw std::runtime_error("The selected node is missing from this subscription; keep the old profile and select a new node explicitly");
     auto config = MakeConfig(chosen, body);
     ValidateConfig(profile, config);
+    // Upgrade before changing the profile: an older service cannot parse the new schema.
+    bool updateService = Installed();
+    if (updateService) PrepareServiceUpdate();
     SaveSettings(profile, chosen);
     WriteSecret(profile / L"subscription.dat", body);
     WriteFile(profile / L"config.yaml", config);
-    if (Installed()) RestartService();
+    if (applyService && updateService) RestartService();
 }
-static void AddFolder() {
+static void AddFolder(HWND owner, HWND target) {
     IFileDialog* dlg{};
     HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
     if (FAILED(hr)) return;
     DWORD flags{}; dlg->GetOptions(&flags);
     dlg->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    dlg->SetTitle(L"选择要递归强制代理的文件夹");
-    if (SUCCEEDED(dlg->Show(mainWindow))) {
+    dlg->SetTitle(L"选择程序文件夹");
+    if (SUCCEEDED(dlg->Show(owner))) {
         IShellItem* item{}; dlg->GetResult(&item); PWSTR name{};
         if (item && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &name))) {
-            auto value = Text(foldersEdit); if (!value.empty()) value += L"\r\n"; value += name;
-            SetWindowTextW(foldersEdit, value.c_str()); CoTaskMemFree(name);
+            auto value = Text(target); if (!value.empty()) value += L"\r\n"; value += name;
+            SetWindowTextW(target, value.c_str()); CoTaskMemFree(name);
         }
         if (item) item->Release();
     }
     dlg->Release();
 }
-static bool IsEditControl(HWND h) {
-    return h && (h == urlEdit || h == foldersEdit || h == suffixEdit || h == keywordEdit);
+
+// ============================================================================
+// Policy Editor Modal (Fluent Light Card Style)
+// ============================================================================
+struct PolicyEditor {
+    Settings::Policy value;
+    HWND name{}, action{}, node{}, table{}, type{}, input{}, add{};
+    RECT cardBasic{}, nameBox{}, cardCond{}, tableFrame{}, inputBox{};
+    struct Condition { int type; std::string value; };
+    std::vector<Condition> conditions;
+    int editing{-1};
+    bool accepted{};
+};
+enum { ID_CONDITION_ADD=501, ID_CONDITION_DELETE, ID_CONDITION_NEW, ID_EDITOR_ACTION, ID_EDITOR_TABLE };
+
+static void RefreshConditions(PolicyEditor& e) {
+    SendMessageW(e.table, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(e.table);
+    const wchar_t* types[] = {L"程序文件夹", L"域名及子域名", L"域名关键词", L"IP / 网段 / 端口"};
+    for (size_t i = 0; i < e.conditions.size(); ++i) {
+        LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = (int)i;
+        item.pszText = const_cast<wchar_t*>(types[e.conditions[i].type]);
+        ListView_InsertItem(e.table, &item);
+        SetCell(e.table, (int)i, 1, Wide(e.conditions[i].value));
+    }
+    SendMessageW(e.table, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(e.table, nullptr, TRUE);
 }
-static void InvalidateInputBox(HWND edit) {
-    RECT r{};
-    if (edit == urlEdit) r = layout.urlBox;
-    else if (edit == foldersEdit) r = layout.foldersBox;
-    else if (edit == suffixEdit) r = layout.suffixBox;
-    else if (edit == keywordEdit) r = layout.keywordBox;
-    else return;
-    InflateRect(&r, S(4), S(4));
-    InvalidateRect(mainWindow, &r, FALSE);
+static void ResetConditionInput(PolicyEditor& e) {
+    e.editing = -1; SetWindowTextW(e.input, L""); SetWindowTextW(e.add, L"添加条件");
+    InvalidateRect(e.add, nullptr, FALSE);
 }
+static void StoreConditionInput(PolicyEditor& e) {
+    auto lines = Lines(e.input);
+    if (lines.empty()) return;
+    int type = (int)SendMessageW(e.type, CB_GETCURSEL, 0, 0);
+    if (e.editing >= 0) {
+        e.conditions.erase(e.conditions.begin() + e.editing);
+        int index = e.editing;
+        for (const auto& line : lines) e.conditions.insert(e.conditions.begin() + index++, {type, line});
+    } else {
+        for (const auto& line : lines) e.conditions.push_back({type, line});
+    }
+    ResetConditionInput(e); RefreshConditions(e);
+}
+static void PaintPolicyEditor(HWND hwnd, PolicyEditor& e) {
+    PAINTSTRUCT ps{};
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT client{}; GetClientRect(hwnd, &client);
+    int w = client.right - client.left, h = client.bottom - client.top;
+    if (w <= 0 || h <= 0) { EndPaint(hwnd, &ps); return; }
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    FillRect(mem, &client, brushCanvas);
+    SetBkMode(mem, TRANSPARENT);
+
+    {
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        // Card 1: Basic Info
+        ui::DrawCard(g, e.cardBasic, currentDpi);
+        int x1 = e.cardBasic.left + S(18);
+        ui::DrawSectionTitle(mem, g, fonts.section, x1, e.cardBasic.top + S(14), L"基础设置", currentDpi);
+        ui::DrawTextAt(mem, fonts.label, ui::kTextLabel, x1, e.cardBasic.top + S(42), L"策略名称", currentDpi);
+        ui::DrawTextAt(mem, fonts.label, ui::kTextLabel, e.cardBasic.left + S(456), e.cardBasic.top + S(42), L"分流动作", currentDpi);
+        ui::DrawInputFrame(g, e.nameBox, e.name, currentDpi);
+        ui::DrawTextAt(mem, fonts.label, ui::kTextLabel, x1, e.cardBasic.top + S(106), L"专属代理节点", currentDpi);
+        ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, x1 + S(96), e.cardBasic.top + S(106), L"仅动作为“代理”时生效", currentDpi);
+
+        // Card 2: Conditions
+        ui::DrawCard(g, e.cardCond, currentDpi);
+        ui::DrawSectionTitle(mem, g, fonts.section, x1, e.cardCond.top + S(14), L"匹配条件", currentDpi);
+        ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, x1 + S(88), e.cardCond.top + S(15), L"双击列表项可编辑", currentDpi);
+        ui::DrawTableFrame(g, e.tableFrame, currentDpi);
+        ui::DrawInputFrame(g, e.inputBox, e.input, currentDpi);
+        ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, x1, e.inputBox.bottom + S(7),
+                       L"支持多行输入；IP 可填单 IP、CIDR 网段、IP:端口或完整链接（路径不参与匹配）",
+                       currentDpi, (e.cardCond.right - e.cardCond.left) - S(36));
+    }
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* e = reinterpret_cast<PolicyEditor*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        e = static_cast<PolicyEditor*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)e);
+    }
+    if (!e) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+    case WM_CREATE: {
+        HINSTANCE instance = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+        ui::ApplyFluentChrome(hwnd, ui::kCanvas);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)appIconBig);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)appIconSmall);
+
+        int M = S(18), P = S(18), W = S(716);
+        e->cardBasic = {M, S(16), W - M, S(188)};
+        e->nameBox   = {M + P, e->cardBasic.top + S(63), e->cardBasic.left + S(442), e->cardBasic.top + S(97)};
+        e->cardCond  = {M, e->cardBasic.bottom + S(14), W - M, S(570)};
+        e->tableFrame = {M + P, e->cardCond.top + S(46), W - M - P, e->cardCond.top + S(218)};
+        e->inputBox  = {M + P, e->cardCond.top + S(264), W - M - P, e->cardCond.top + S(334)};
+
+        auto makeEdit = [&](const wchar_t* text, DWORD style, int x, int y, int w, int h) {
+            HWND child = CreateWindowExW(0, L"EDIT", text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd, nullptr, instance, nullptr);
+            SendMessageW(child, WM_SETFONT, (WPARAM)fonts.body, TRUE);
+            SetWindowTheme(child, L"Explorer", nullptr);
+            return child;
+        };
+        auto makeCombo = [&](DWORD style, int id, int x, int y, int w, int h) {
+            HWND child = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd, (HMENU)(INT_PTR)id, instance, nullptr);
+            SendMessageW(child, WM_SETFONT, (WPARAM)fonts.body, TRUE);
+            SetWindowTheme(child, L"Explorer", nullptr);
+            SendMessageW(child, CB_SETITEMHEIGHT, (WPARAM)-1, S(28));
+            SendMessageW(child, CB_SETITEMHEIGHT, 0, S(24));
+            return child;
+        };
+
+        int singleH = ui::MeasureSingleLineHeight(hwnd, fonts.body);
+        int nameY = e->nameBox.top + max(S(4), ((int)(e->nameBox.bottom - e->nameBox.top) - singleH) / 2);
+        e->name = makeEdit(Wide(e->value.name).c_str(), ES_AUTOHSCROLL | WS_TABSTOP,
+                           e->nameBox.left + S(10), nameY, (e->nameBox.right - e->nameBox.left) - S(20), singleH + S(2));
+        SendMessageW(e->name, EM_SETLIMITTEXT, 120, 0);
+
+        e->action = makeCombo(CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, ID_EDITOR_ACTION,
+                              e->cardBasic.left + S(456), e->cardBasic.top + S(63), (e->cardBasic.right - e->cardBasic.left) - S(456) - P, S(160));
+        for (const auto* label : {L"代理", L"直连", L"拦截"}) SendMessageW(e->action, CB_ADDSTRING, 0, (LPARAM)label);
+        SendMessageW(e->action, CB_SETCURSEL, e->value.action == "direct" ? 1 : e->value.action == "block" ? 2 : 0, 0);
+
+        e->node = makeCombo(CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0,
+                            M + P, e->cardBasic.top + S(128), (e->cardBasic.right - e->cardBasic.left) - P * 2, S(260));
+        auto selected = e->value.node.empty() ? ChosenNode(nodeCombo) : e->value.node;
+        PopulateNodes(e->node, Gather(), selected);
+        EnableWindow(e->node, SendMessageW(e->action, CB_GETCURSEL, 0, 0) == 0);
+
+        // Card 2 top-right buttons
+        HWND bDel = ui::CreateFluentButton(hwnd, instance, L"删除条件", ID_CONDITION_DELETE, ui::BtnKind::Danger, ui::kCard, fonts.button, currentDpi);
+        HWND bNew = ui::CreateFluentButton(hwnd, instance, L"清空输入", ID_CONDITION_NEW, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+        MoveWindow(bDel, W - M - P - S(82), e->cardCond.top + S(10), S(82), S(28), TRUE);
+        MoveWindow(bNew, W - M - P - S(172), e->cardCond.top + S(10), S(82), S(28), TRUE);
+
+        e->table = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
+                                   e->tableFrame.left + S(2), e->tableFrame.top + S(2),
+                                   (e->tableFrame.right - e->tableFrame.left) - S(4), (e->tableFrame.bottom - e->tableFrame.top) - S(4),
+                                   hwnd, (HMENU)(INT_PTR)ID_EDITOR_TABLE, instance, nullptr);
+        SendMessageW(e->table, WM_SETFONT, (WPARAM)fonts.body, TRUE);
+        SetWindowTheme(e->table, L"Explorer", nullptr);
+        ListView_SetExtendedListViewStyle(e->table, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+        ui::SetListViewRowHeight(e->table, S(30));
+        LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH;
+        col.pszText = const_cast<wchar_t*>(L"条件类型"); col.cx = S(138); ListView_InsertColumn(e->table, 0, &col);
+        col.pszText = const_cast<wchar_t*>(L"匹配内容"); col.cx = (e->tableFrame.right - e->tableFrame.left) - S(146); ListView_InsertColumn(e->table, 1, &col);
+
+        int barY = e->tableFrame.bottom + S(10);
+        e->type = makeCombo(CBS_DROPDOWNLIST | WS_TABSTOP, 0, M + P, barY, S(162), S(160));
+        for (const auto* label : {L"程序文件夹", L"域名及子域名", L"域名关键词", L"IP / 网段 / 端口"}) SendMessageW(e->type, CB_ADDSTRING, 0, (LPARAM)label);
+        SendMessageW(e->type, CB_SETCURSEL, 0, 0);
+
+        HWND bPick = ui::CreateFluentButton(hwnd, instance, L"选择文件夹…", ID_POLICY_EDITOR_PICK, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+        MoveWindow(bPick, M + P + S(172), barY, S(116), S(32), TRUE);
+
+        e->add = ui::CreateFluentButton(hwnd, instance, L"添加条件", ID_CONDITION_ADD, ui::BtnKind::Tinted, ui::kCard, fonts.button, currentDpi);
+        MoveWindow(e->add, W - M - P - S(104), barY, S(104), S(32), TRUE);
+
+        e->input = makeEdit(L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP,
+                            e->inputBox.left + S(9), e->inputBox.top + S(7),
+                            (e->inputBox.right - e->inputBox.left) - S(18), (e->inputBox.bottom - e->inputBox.top) - S(14));
+        SendMessageW(e->input, EM_SETLIMITTEXT, 131072, 0);
+
+        // Footer buttons
+        int footY = e->cardCond.bottom + S(14);
+        HWND bCancel = ui::CreateFluentButton(hwnd, instance, L"取消", ID_POLICY_EDITOR_CANCEL, ui::BtnKind::Secondary, ui::kCanvas, fonts.button, currentDpi);
+        HWND bOk     = ui::CreateFluentButton(hwnd, instance, L"确定", ID_POLICY_EDITOR_SAVE, ui::BtnKind::Primary, ui::kCanvas, fonts.button, currentDpi);
+        MoveWindow(bCancel, W - M - S(100), footY, S(100), S(36), TRUE);
+        MoveWindow(bOk,     W - M - S(212), footY, S(102), S(36), TRUE);
+
+        for (const auto& value : e->value.folders) e->conditions.push_back({0, value});
+        for (const auto& value : e->value.suffixes) e->conditions.push_back({1, value});
+        for (const auto& value : e->value.keywords) e->conditions.push_back({2, value});
+        for (const auto& value : e->value.ips) e->conditions.push_back({3, value});
+        RefreshConditions(*e); return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        PaintPolicyEditor(hwnd, *e);
+        return 0;
+    case WM_DRAWITEM:
+        if (lp && ((const DRAWITEMSTRUCT*)lp)->CtlType == ODT_BUTTON) {
+            ui::DrawOwnerButton((const DRAWITEMSTRUCT*)lp);
+            return TRUE;
+        }
+        break;
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)wp, ui::kTextPrimary);
+        SetBkColor((HDC)wp, ui::kCard);
+        return (LRESULT)brushCard;
+    case WM_CTLCOLORSTATIC:
+        SetTextColor((HDC)wp, ui::kTextMuted);
+        SetBkColor((HDC)wp, ui::kDisabledBg);
+        return (LRESULT)brushDisabledEdit;
+    case WM_NOTIFY: {
+        auto* nm = (NMHDR*)lp;
+        if (nm->hwndFrom == e->table) {
+            if (nm->code == NM_DBLCLK) {
+                int selected = ListView_GetNextItem(e->table, -1, LVNI_SELECTED);
+                if (selected >= 0) {
+                    e->editing = selected;
+                    SendMessageW(e->type, CB_SETCURSEL, e->conditions[selected].type, 0);
+                    SetWindowTextW(e->input, Wide(e->conditions[selected].value).c_str());
+                    SetWindowTextW(e->add, L"更新条件");
+                    InvalidateRect(e->add, nullptr, FALSE);
+                    SetFocus(e->input);
+                }
+            } else if (nm->code == NM_CUSTOMDRAW) {
+                auto* cd = (NMLVCUSTOMDRAW*)lp;
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                    int row = (int)cd->nmcd.dwItemSpec;
+                    cd->clrTextBk = (row % 2 == 1) ? ui::kRowAlt : ui::kCard;
+                    if (cd->iSubItem == 0 && row >= 0 && row < (int)e->conditions.size()) {
+                        int t = e->conditions[row].type;
+                        cd->clrText = t == 0 ? ui::kAccentDark : t == 1 ? RGB(4, 120, 87) : t == 2 ? RGB(147, 51, 234) : RGB(194, 65, 12);
+                    } else {
+                        cd->clrText = ui::kTextPrimary;
+                    }
+                    return CDRF_NEWFONT;
+                }
+            }
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        if ((HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) && ((HWND)lp == e->name || (HWND)lp == e->input)) {
+            RECT r = ((HWND)lp == e->name) ? e->nameBox : e->inputBox;
+            InflateRect(&r, S(4), S(4));
+            InvalidateRect(hwnd, &r, FALSE);
+            return 0;
+        }
+        try {
+            switch (LOWORD(wp)) {
+            case ID_EDITOR_ACTION:
+                if (HIWORD(wp) == CBN_SELCHANGE) EnableWindow(e->node, SendMessageW(e->action, CB_GETCURSEL, 0, 0) == 0);
+                break;
+            case ID_POLICY_EDITOR_PICK:
+                ResetConditionInput(*e); SendMessageW(e->type, CB_SETCURSEL, 0, 0);
+                AddFolder(hwnd, e->input); if (!Text(e->input).empty()) StoreConditionInput(*e); break;
+            case ID_CONDITION_NEW: ResetConditionInput(*e); SetFocus(e->input); break;
+            case ID_CONDITION_ADD: StoreConditionInput(*e); break;
+            case ID_CONDITION_DELETE: {
+                int selected = ListView_GetNextItem(e->table, -1, LVNI_SELECTED);
+                if (selected >= 0) { e->conditions.erase(e->conditions.begin() + selected); ResetConditionInput(*e); RefreshConditions(*e); }
+                break;
+            }
+            case ID_POLICY_EDITOR_SAVE: {
+                StoreConditionInput(*e);
+                Settings::Policy value;
+                auto name = Lines(e->name);
+                if (name.size() != 1) throw std::runtime_error("Enter a policy name");
+                value.name = name.front();
+                int action = (int)SendMessageW(e->action, CB_GETCURSEL, 0, 0);
+                value.action = action == 1 ? "direct" : action == 2 ? "block" : "proxy";
+                if (action == 0) {
+                    int node = (int)SendMessageW(e->node, CB_GETCURSEL, 0, 0);
+                    if (node < 0 || SendMessageW(e->node, CB_GETITEMDATA, node, 0) == 1)
+                        throw std::runtime_error("Select an available dedicated node; refresh the subscription first if needed");
+                    value.node = ChosenNode(e->node);
+                }
+                for (const auto& c : e->conditions)
+                    (c.type == 0 ? value.folders : c.type == 1 ? value.suffixes : c.type == 2 ? value.keywords : value.ips).push_back(c.value);
+                auto settings = Gather(); settings.policies = {value};
+                MakeConfig(settings, CachedBody(settings));
+                e->value = std::move(value); e->accepted = true; DestroyWindow(hwnd); break;
+            }
+            case IDCANCEL:
+            case ID_POLICY_EDITOR_CANCEL: DestroyWindow(hwnd); break;
+            }
+        } catch (const std::exception& ex) { MessageBoxW(hwnd, Wide(ex.what()).c_str(), L"配置未保存", MB_OK | MB_ICONERROR); }
+        return 0;
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void EditPolicy(int index) {
+    PolicyEditor editor;
+    if (index >= 0) editor.value = policies[index];
+    else { editor.value.name = Utf8(L"新配置"); editor.value.action = "proxy"; }
+    auto instance = (HINSTANCE)GetWindowLongPtrW(mainWindow, GWLP_HINSTANCE);
+    WNDCLASSW cls{}; cls.lpfnWndProc = PolicyEditorProc; cls.hInstance = instance;
+    cls.lpszClassName = L"FolderProxyPolicyEditor"; cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    cls.hbrBackground = brushCanvas; RegisterClassW(&cls);
+    RECT bounds{0, 0, S(716), S(636)}, owner{}; GetWindowRect(mainWindow, &owner);
+    DWORD style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    AdjustWindowRectExForDpi(&bounds, style, FALSE, WS_EX_DLGMODALFRAME, currentDpi);
+    int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = max<int>(wa.left, min<int>(wa.right - width,  owner.left + (owner.right - owner.left - width) / 2));
+    int y = max<int>(wa.top,  min<int>(wa.bottom - height, owner.top + (owner.bottom - owner.top - height) / 2));
+    HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME, cls.lpszClassName, index < 0 ? L"新增分流策略" : L"编辑分流策略", style,
+        x, y, width, height, mainWindow, nullptr, instance, &editor);
+    if (!window) throw std::runtime_error("Cannot create policy editor");
+    EnableWindow(mainWindow, FALSE); ShowWindow(window, SW_SHOW); SetFocus(editor.name);
+    MSG message{};
+    while (IsWindow(window) && GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+    }
+    EnableWindow(mainWindow, TRUE); SetForegroundWindow(mainWindow);
+    nodeChoices.erase(editor.node);
+    if (editor.accepted) {
+        if (index < 0) { index = (int)policies.size(); policies.push_back(std::move(editor.value)); }
+        else policies[index] = std::move(editor.value);
+        RefreshPolicies(index);
+    }
+}
+
+static int HitTestSidebar(POINT pt) {
+    for (int i = 0; i < 3; ++i) {
+        if (PtInRect(&layout.navRect[i], pt)) return i;
+    }
+    if (PtInRect(&layout.sideStatusCard, pt)) return 3;
+    return -1;
+}
+
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (taskbarCreatedMessage && msg == taskbarCreatedMessage) {
         trayAdded = false;
@@ -953,25 +1079,20 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DRAWITEM:
         if (lp && ((const DRAWITEMSTRUCT*)lp)->CtlType == ODT_BUTTON) {
-            DrawOwnerButton((const DRAWITEMSTRUCT*)lp);
+            ui::DrawOwnerButton((const DRAWITEMSTRUCT*)lp);
             return TRUE;
         }
         break;
     case WM_CTLCOLOREDIT:
-        SetTextColor((HDC)wp, kColTextPrimary);
-        SetBkColor((HDC)wp, kColCard);
+        SetTextColor((HDC)wp, ui::kTextPrimary);
+        SetBkColor((HDC)wp, ui::kCard);
         return (LRESULT)brushCard;
     case WM_CTLCOLORSTATIC:
-        if (IsEditControl((HWND)lp)) {
-            SetTextColor((HDC)wp, kColTextMuted);
-            SetBkColor((HDC)wp, kColDisabledBg);
-            return (LRESULT)brushDisabledEdit;
-        }
-        SetBkColor((HDC)wp, kColCanvas);
+        SetBkColor((HDC)wp, ui::kCanvas);
         return (LRESULT)brushCanvas;
     case WM_GETMINMAXINFO: {
         auto* mmi = (MINMAXINFO*)lp;
-        RECT rc{0, 0, S(760), S(620)};
+        RECT rc{0, 0, S(780), S(560)};
         AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE), FALSE,
                                  (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE), (UINT)currentDpi);
         mmi->ptMinTrackSize.x = rc.right - rc.left;
@@ -981,9 +1102,134 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE:
         if (wp != SIZE_MINIMIZED) UpdateLayout(LOWORD(lp), HIWORD(lp));
         return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT pt{}; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+            if (HitTestSidebar(pt) >= 0) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
+        int hit = HitTestSidebar(pt);
+        if (hit >= 0 && hit <= 2) { SelectTab(hit); return 0; }
+        if (hit == 3) { SelectTab(2); return 0; }
+        break;
+    }
+    case WM_MOUSELEAVE:
+        trackingMouse = false;
+        if (hoveredNav != -1) {
+            hoveredNav = -1;
+            InvalidateRect(hwnd, &layout.sidebar, FALSE);
+        }
+        return 0;
+    case WM_NOTIFY: {
+        auto* notification = (NMHDR*)lp;
+        if (notification->hwndFrom == policyList) {
+            if (notification->code == NM_CUSTOMDRAW) {
+                auto* cd = (NMLVCUSTOMDRAW*)lp;
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                    int row = (int)cd->nmcd.dwItemSpec;
+                    COLORREF baseBg = (row % 2 == 1) ? ui::kRowAlt : ui::kCard;
+                    cd->clrTextBk = baseBg;
+                    if (cd->iSubItem == 0) {
+                        cd->clrText = ui::kTextMuted;
+                    } else if (cd->iSubItem == 1) {
+                        cd->clrText = ui::kTextPrimary;
+                    } else if (cd->iSubItem == 2 && row >= 0 && row < (int)policies.size()) {
+                        const auto& act = policies[row].action;
+                        if (act == "direct")      { cd->clrText = RGB(4, 120, 87);   cd->clrTextBk = RGB(236, 253, 245); }
+                        else if (act == "block")  { cd->clrText = RGB(220, 38, 38);  cd->clrTextBk = RGB(254, 242, 242); }
+                        else                      { cd->clrText = ui::kAccentDark;   cd->clrTextBk = ui::kAccentSoft; }
+                    } else if (cd->iSubItem == 3) {
+                        cd->clrText = (row >= 0 && row < (int)policies.size() && policies[row].action != "proxy") ? ui::kTextMuted : ui::kTextLabel;
+                    } else {
+                        cd->clrText = RGB(71, 85, 105);
+                    }
+                    return CDRF_NEWFONT;
+                }
+            }
+            if (busy) break;
+            if (notification->code == NM_DBLCLK) {
+                int index = ListView_GetNextItem(policyList, -1, LVNI_SELECTED);
+                if (index >= 0) EditPolicy(index);
+            } else if (notification->code == LVN_BEGINDRAG) {
+                policyDragIndex = ((NMLISTVIEW*)lp)->iItem;
+                policyDragging = policyDragIndex >= 0;
+                if (policyDragging) SetCapture(hwnd);
+            }
+            return 0;
+        }
+        if (notification->hwndFrom == sourceList) {
+            if (notification->code == NM_CUSTOMDRAW) {
+                auto* cd = (NMLVCUSTOMDRAW*)lp;
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                    int row = (int)cd->nmcd.dwItemSpec;
+                    cd->clrTextBk = (row % 2 == 1) ? ui::kRowAlt : ui::kCard;
+                    if (cd->iSubItem == 1 && row >= 0 && row < (int)sources.size()) {
+                        cd->clrText = sources[row].kind == "file" ? RGB(4, 120, 87) : ui::kAccentDark;
+                    } else if (cd->iSubItem == 3) {
+                        cd->clrText = ui::kTextMuted;
+                    } else {
+                        cd->clrText = ui::kTextPrimary;
+                    }
+                    return CDRF_NEWFONT;
+                }
+            } else if (notification->code == NM_DBLCLK && !busy) {
+                PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(ID_SOURCES, BN_CLICKED), (LPARAM)btnSources);
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_MOUSEMOVE:
+        if (policyDragging) {
+            POINT point{(short)LOWORD(lp), (short)HIWORD(lp)}; MapWindowPoints(hwnd, policyList, &point, 1);
+            RECT bounds{}; GetClientRect(policyList, &bounds);
+            if (point.y < S(28)) ListView_Scroll(policyList, 0, -S(24));
+            else if (point.y > bounds.bottom - S(20)) ListView_Scroll(policyList, 0, S(24));
+            LVHITTESTINFO hit{}; hit.pt = point;
+            int target = ListView_HitTest(policyList, &hit);
+            ListView_SetItemState(policyList, -1, 0, LVIS_DROPHILITED);
+            if (target >= 0) ListView_SetItemState(policyList, target, LVIS_DROPHILITED, LVIS_DROPHILITED);
+            SetCursor(LoadCursorW(nullptr, IDC_SIZENS)); return 0;
+        } else {
+            POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
+            int hit = HitTestSidebar(pt);
+            if (hit != hoveredNav) {
+                hoveredNav = hit;
+                InvalidateRect(hwnd, &layout.sidebar, FALSE);
+            }
+            if (!trackingMouse) {
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
+                trackingMouse = true;
+            }
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (policyDragging) {
+            POINT point{(short)LOWORD(lp), (short)HIWORD(lp)}; MapWindowPoints(hwnd, policyList, &point, 1);
+            LVHITTESTINFO hit{}; hit.pt = point; int target = ListView_HitTest(policyList, &hit);
+            RECT bounds{}; GetClientRect(policyList, &bounds);
+            if (target < 0 && PtInRect(&bounds, point) && point.y > S(28)) target = (int)policies.size() - 1;
+            int from = policyDragIndex; policyDragging = false; ReleaseCapture();
+            ListView_SetItemState(policyList, -1, 0, LVIS_DROPHILITED);
+            MovePolicy(from, target); return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        policyDragging = false; policyDragIndex = -1;
+        ListView_SetItemState(policyList, -1, 0, LVIS_DROPHILITED); return 0;
     case WM_DPICHANGED: {
         currentDpi = HIWORD(wp);
-        CreateFonts(currentDpi);
+        fonts.Create(currentDpi);
         ApplyFontsToControls();
         auto* suggested = (const RECT*)lp;
         SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
@@ -1003,23 +1249,45 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TASK_DONE: {
         std::unique_ptr<std::wstring> result((std::wstring*)lp);
         busy = false; for (HWND h : actions) EnableWindow(h, TRUE);
-        try { Fill(); } catch (...) {}
+        if (result->rfind(L"操作失败：", 0) != 0) { try { Fill(); } catch (...) {} }
         State();
         InvalidateRect(hwnd, nullptr, FALSE);
         MessageBoxW(hwnd, result->c_str(), L"FolderProxy", MB_OK | MB_ICONINFORMATION); return 0;
     }
     case WM_COMMAND:
-        if ((HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) && IsEditControl((HWND)lp)) {
-            InvalidateInputBox((HWND)lp);
-            return 0;
-        }
         if (busy) return 0;
         try {
             switch (LOWORD(wp)) {
-            case ID_ADD_FOLDER: AddFolder(); break;
+            case ID_SOURCES: {
+                auto settings = Gather();
+                if (ManageSources(hwnd, settings, fonts.body, currentDpi)) {
+                    sources = settings.sources;
+                    RefreshSourceList();
+                    PopulateNodes(nodeCombo, settings, settings.selected);
+                    RefreshPolicies();
+                }
+                break;
+            }
+            case ID_POLICY_ADD: EditPolicy(-1); break;
+            case ID_POLICY_EDIT: {
+                int index = ListView_GetNextItem(policyList, -1, LVNI_SELECTED);
+                if (index >= 0) EditPolicy(index); break;
+            }
+            case ID_POLICY_DELETE: {
+                int index = ListView_GetNextItem(policyList, -1, LVNI_SELECTED);
+                if (index >= 0 && MessageBoxW(hwnd, L"删除选中的配置？保存并应用后生效。", L"删除配置", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                    policies.erase(policies.begin() + index); RefreshPolicies(min(index, (int)policies.size() - 1));
+                }
+                break;
+            }
+            case ID_POLICY_UP:
+            case ID_POLICY_DOWN: {
+                int index = ListView_GetNextItem(policyList, -1, LVNI_SELECTED);
+                MovePolicy(index, index + (LOWORD(wp) == ID_POLICY_UP ? -1 : 1)); break;
+            }
             case ID_REFRESH: {
                 auto s = Gather();
-                Task([s] { Save(s, true); return L"订阅已更新，规则已校验并保存。"; }); break;
+                Task([s] { Save(s, true); return L"所有来源已重新读取，规则已校验并保存。"; }); break;
             }
             case ID_SAVE: {
                 auto s = Gather();
@@ -1030,7 +1298,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     L"安装并启用", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) break;
                 auto s = Gather();
                 Task([s] {
-                    Save(s, false); InstallService(profile); profile = DataDir();
+                    Save(s, false, false); InstallService(profile); profile = DataDir();
                     return L"服务与持久/启动期过滤规则已安装。\n请按 README 完成节点失效、内核退出及重启验收后，再依赖该保护。";
                 }); break;
             }
@@ -1081,21 +1349,21 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
     }
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&icc);
 
     ULONG_PTR gdipToken{};
     Gdiplus::GdiplusStartupInput gdipInput;
     Gdiplus::GdiplusStartup(&gdipToken, &gdipInput, nullptr);
 
-    brushCanvas       = CreateSolidBrush(kColCanvas);
-    brushCard         = CreateSolidBrush(kColCard);
-    brushDisabledEdit = CreateSolidBrush(kColDisabledBg);
+    brushCanvas       = CreateSolidBrush(ui::kCanvas);
+    brushCard         = CreateSolidBrush(ui::kCard);
+    brushDisabledEdit = CreateSolidBrush(ui::kDisabledBg);
 
     currentDpi = (int)GetDpiForSystem();
-    CreateFonts(currentDpi);
-    appIconBig   = CreateShieldIcon(48, false, false);
-    appIconSmall = CreateShieldIcon(20, false, false);
+    fonts.Create(currentDpi);
+    appIconBig   = ui::CreateShieldIcon(48, false, false);
+    appIconSmall = ui::CreateShieldIcon(20, false, false);
 
     WNDCLASSEXW cls{sizeof(cls)};
     cls.lpfnWndProc = WindowProc;
@@ -1108,16 +1376,15 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     RegisterClassExW(&cls);
 
     DWORD winStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-    RECT rect{0, 0, S(880), S(740)};
+    RECT rect{0, 0, S(940), S(640)};
     AdjustWindowRectExForDpi(&rect, winStyle, FALSE, 0, (UINT)currentDpi);
     int winW = rect.right - rect.left;
     int winH = rect.bottom - rect.top;
 
-    // Clamp & center on primary work area
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-    int maxW = max<int>(S(640), (int)(workArea.right - workArea.left) - S(32));
-    int maxH = max<int>(S(540), (int)(workArea.bottom - workArea.top) - S(32));
+    int maxW = max<int>(S(680), (int)(workArea.right - workArea.left) - S(32));
+    int maxH = max<int>(S(520), (int)(workArea.bottom - workArea.top) - S(32));
     winW = min(winW, maxW);
     winH = min(winH, maxH);
     int posX = workArea.left + max<int>(0, (int)((workArea.right - workArea.left) - winW) / 2);
@@ -1126,47 +1393,68 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     mainWindow = CreateWindowExW(0, cls.lpszClassName, L"FolderProxy · 目录代理", winStyle,
         posX, posY, winW, winH, nullptr, nullptr, instance, nullptr);
 
-    // Match actual monitor DPI after creation
     currentDpi = (int)GetDpiForWindow(mainWindow);
-    CreateFonts(currentDpi);
-
-    // Windows 11 DWM visual styling (light titlebar matching canvas + rounded corners)
-    BOOL darkMode = FALSE;
-    DwmSetWindowAttribute(mainWindow, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
-    COLORREF captionColor = kColCanvas;
-    DwmSetWindowAttribute(mainWindow, DWMWA_CAPTION_COLOR, &captionColor, sizeof(captionColor));
-    COLORREF titleTextColor = kColTextPrimary;
-    DwmSetWindowAttribute(mainWindow, DWMWA_TEXT_COLOR, &titleTextColor, sizeof(titleTextColor));
-    DWORD cornerPref = 2; // DWMWCP_ROUND
-    DwmSetWindowAttribute(mainWindow, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
-
+    fonts.Create(currentDpi);
+    ui::ApplyFluentChrome(mainWindow, ui::kCanvas);
     SendMessageW(mainWindow, WM_SETICON, ICON_BIG, (LPARAM)appIconBig);
     SendMessageW(mainWindow, WM_SETICON, ICON_SMALL, (LPARAM)appIconSmall);
 
     trayMessage = WM_TRAY; taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
 
-    urlEdit      = MakeEdit(instance, ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP);
-    btnRefresh   = MakeButton(instance, L"更新订阅", ID_REFRESH, BtnKind::Tinted, kColCard);
-    nodeCombo    = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                                   0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
+    // Sidebar Save Button
+    btnSave = ui::CreateFluentButton(mainWindow, instance, L"保存并应用", ID_SAVE, ui::BtnKind::Primary, ui::kSidebar, fonts.button, currentDpi);
+
+    // Tab 0: Policy Table & Toolbar
+    policyList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+        LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
+    SetWindowTheme(policyList, L"Explorer", nullptr);
+    ListView_SetExtendedListViewStyle(policyList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    {
+        const wchar_t* titles[5] = {L"#", L"策略名称", L"动作", L"专属节点", L"匹配条件"};
+        for (int i = 0; i < 5; ++i) {
+            LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+            col.fmt = (i == 0 || i == 2) ? LVCFMT_CENTER : LVCFMT_LEFT;
+            col.cx = S(100); col.pszText = const_cast<wchar_t*>(titles[i]);
+            ListView_InsertColumn(policyList, i, &col);
+        }
+    }
+    btnPolicyAdd    = ui::CreateFluentButton(mainWindow, instance, L"+ 新增策略", ID_POLICY_ADD, ui::BtnKind::Tinted, ui::kCard, fonts.button, currentDpi);
+    btnPolicyEdit   = ui::CreateFluentButton(mainWindow, instance, L"编辑", ID_POLICY_EDIT, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    btnPolicyUp     = ui::CreateFluentButton(mainWindow, instance, L"上移", ID_POLICY_UP, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    btnPolicyDown   = ui::CreateFluentButton(mainWindow, instance, L"下移", ID_POLICY_DOWN, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    btnPolicyDelete = ui::CreateFluentButton(mainWindow, instance, L"删除", ID_POLICY_DELETE, ui::BtnKind::Danger, ui::kCard, fonts.button, currentDpi);
+
+    // Tab 1: Sources & Default Node
+    sourceList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP |
+        LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
+    SetWindowTheme(sourceList, L"Explorer", nullptr);
+    ListView_SetExtendedListViewStyle(sourceList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    {
+        const wchar_t* titles[4] = {L"来源名称", L"类型", L"节点数", L"链接 / 文件"};
+        for (int i = 0; i < 4; ++i) {
+            LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+            col.fmt = (i == 2) ? LVCFMT_CENTER : LVCFMT_LEFT;
+            col.cx = S(100); col.pszText = const_cast<wchar_t*>(titles[i]);
+            ListView_InsertColumn(sourceList, i, &col);
+        }
+    }
+    btnSources = ui::CreateFluentButton(mainWindow, instance, L"管理来源", ID_SOURCES, ui::BtnKind::Tinted, ui::kCard, fonts.button, currentDpi);
+    btnRefresh = ui::CreateFluentButton(mainWindow, instance, L"刷新全部", ID_REFRESH, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    nodeCombo  = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                                 0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
     SetWindowTheme(nodeCombo, L"Explorer", nullptr);
-    btnAddFolder = MakeButton(instance, L"+ 选择文件夹…", ID_ADD_FOLDER, BtnKind::Tinted, kColCard);
-    foldersEdit  = MakeEdit(instance, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP);
-    suffixEdit   = MakeEdit(instance, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP);
-    keywordEdit  = MakeEdit(instance, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP);
 
-    btnSave    = MakeButton(instance, L"保存并应用", ID_SAVE, BtnKind::Primary, kColCanvas);
-    btnInstall = MakeButton(instance, L"安装并启用", ID_INSTALL, BtnKind::Success, kColCanvas);
-    btnRecover = MakeButton(instance, L"重启服务", ID_RECOVER, BtnKind::Secondary, kColCanvas);
-    btnLogs    = MakeButton(instance, L"打开数据目录", ID_LOGS, BtnKind::Secondary, kColCanvas);
-    btnRemove  = MakeButton(instance, L"解除保护并卸载服务", ID_REMOVE, BtnKind::Danger, kColCanvas);
+    // Tab 2: Service & Protection
+    btnInstall = ui::CreateFluentButton(mainWindow, instance, L"安装并启用", ID_INSTALL, ui::BtnKind::Success, ui::kCard, fonts.button, currentDpi);
+    btnRecover = ui::CreateFluentButton(mainWindow, instance, L"重启服务", ID_RECOVER, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    btnLogs    = ui::CreateFluentButton(mainWindow, instance, L"打开数据目录", ID_LOGS, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    btnRemove  = ui::CreateFluentButton(mainWindow, instance, L"解除保护并卸载服务", ID_REMOVE, ui::BtnKind::Danger, ui::kCard, fonts.button, currentDpi);
 
-    actions = {btnRefresh, btnAddFolder, btnSave, btnInstall, btnRecover, btnLogs, btnRemove,
-               urlEdit, foldersEdit, suffixEdit, keywordEdit, nodeCombo};
+    actions = {btnRefresh, btnSources, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
+               btnSave, btnInstall, btnRecover, btnLogs, btnRemove, policyList, sourceList, nodeCombo};
 
     ApplyFontsToControls();
-    SendMessageW(urlEdit, EM_SETLIMITTEXT, 16384, 0);
-    for (HWND edit : {foldersEdit, suffixEdit, keywordEdit}) SendMessageW(edit, EM_SETLIMITTEXT, 131072, 0);
+    UpdateTabVisibility();
 
     RECT client{}; GetClientRect(mainWindow, &client);
     UpdateLayout(client.right - client.left, client.bottom - client.top);
@@ -1174,6 +1462,7 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     Fill(); State();
     if (previewMode) {
         for (HWND h : actions) EnableWindow(h, FALSE);
+        for (HWND h : {btnSources, sourceList, nodeCombo, policyList, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown}) EnableWindow(h, TRUE);
         SetWindowTextW(mainWindow, L"FolderProxy · 界面预览（不会修改系统）");
         SetStatusDisplay(L"界面预览 · 服务与网络规则均未安装");
     } else {
@@ -1184,8 +1473,9 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     MSG message{}; while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(mainWindow, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
     }
-    buttonMeta.clear();
-    DestroyFonts();
+    ui::ButtonRegistry().clear();
+    nodeChoices.clear();
+    fonts.Destroy();
     if (appIconBig) { DestroyIcon(appIconBig); appIconBig = nullptr; }
     if (appIconSmall) { DestroyIcon(appIconSmall); appIconSmall = nullptr; }
     if (brushCanvas) { DeleteObject(brushCanvas); brushCanvas = nullptr; }
@@ -1215,15 +1505,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         else if (count == 3 && wcscmp(argv[1],L"--diagnose")==0) WriteFile(fs::path(argv[2]),GuardReport());
         else if (count == 3 && wcscmp(argv[1],L"--self-test")==0) {
-            SelfTest(); WriteFile(fs::path(argv[2]),"PASS: folder boundaries/case/subfolders; rule order; UDP reject fallback; invalid nodes/paths/domains; subscription isolation.\n");
+            SelfTest(); WriteFile(fs::path(argv[2]),"PASS: folder boundaries/case/subfolders; policy priority/actions; dedicated nodes/reordering; legacy migration; source merging/isolation; IPv4/IPv6/CIDR/IP+port/URL conditions; IP priority and UDP reject fallback; invalid nodes/paths/domains/IPs/ports.\n");
         }
         else if (count == 3 && wcscmp(argv[1],L"--compile-profile")==0) CompileProfile(fs::path(argv[2]),false);
         else if (count == 5 && wcscmp(argv[1],L"--config-from-files")==0) {
             auto settingsNode = YAML::Load(ReadFile(fs::path(argv[2])));
-            Settings s; s.selected=settingsNode["selected"].as<std::string>();
-            if(settingsNode["folders"])s.folders=settingsNode["folders"].as<std::vector<std::string>>();
-            if(settingsNode["suffixes"])s.suffixes=settingsNode["suffixes"].as<std::vector<std::string>>();
-            if(settingsNode["keywords"])s.keywords=settingsNode["keywords"].as<std::vector<std::string>>();
+            auto s = ParseSettings(settingsNode);
             WriteFile(fs::path(argv[4]),MakeConfig(s,ReadFile(fs::path(argv[3]))));
         }
         else if (count > 1) throw std::runtime_error("Unknown command line option");

@@ -1,0 +1,501 @@
+#pragma once
+#include <algorithm>
+using std::min;
+using std::max;
+#include <windows.h>
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <string>
+#include <unordered_map>
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
+#endif
+
+namespace ui {
+
+// Fluent Light Palette
+inline constexpr COLORREF kCanvas        = RGB(243, 246, 250);
+inline constexpr COLORREF kSidebar       = RGB(248, 250, 252);
+inline constexpr COLORREF kCard          = RGB(255, 255, 255);
+inline constexpr COLORREF kBorder        = RGB(226, 232, 240);
+inline constexpr COLORREF kInputBorder   = RGB(203, 213, 225);
+inline constexpr COLORREF kDisabledBg    = RGB(248, 250, 252);
+inline constexpr COLORREF kRowAlt        = RGB(249, 250, 252);
+inline constexpr COLORREF kTextPrimary   = RGB(15, 23, 42);
+inline constexpr COLORREF kTextLabel     = RGB(51, 65, 85);
+inline constexpr COLORREF kTextMuted     = RGB(100, 116, 139);
+inline constexpr COLORREF kAccent        = RGB(37, 99, 235);
+inline constexpr COLORREF kAccentSoft    = RGB(239, 246, 255);
+inline constexpr COLORREF kAccentBorder  = RGB(191, 219, 254);
+inline constexpr COLORREF kAccentDark    = RGB(29, 78, 216);
+
+enum class BtnKind { Primary, Success, Secondary, Tinted, Danger };
+
+struct BtnMeta {
+    BtnKind kind = BtnKind::Secondary;
+    COLORREF parentBg = kCanvas;
+    HFONT font{};
+    int dpi = 96;
+    bool hovered = false;
+};
+
+struct FontSet {
+    HFONT body{};
+    HFONT title{};
+    HFONT pageTitle{};
+    HFONT subtitle{};
+    HFONT section{};
+    HFONT label{};
+    HFONT button{};
+    HFONT badge{};
+    HFONT nav{};
+    HFONT navActive{};
+
+    void Destroy() {
+        for (HFONT* f : {&body, &title, &pageTitle, &subtitle, &section, &label, &button, &badge, &nav, &navActive}) {
+            if (*f) { DeleteObject(*f); *f = nullptr; }
+        }
+    }
+    void Create(int dpi) {
+        Destroy();
+        auto mk = [dpi](int pt, int weight) {
+            return CreateFontW(-MulDiv(pt, dpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+        };
+        body      = mk(9,  FW_NORMAL);
+        title     = mk(13, FW_SEMIBOLD);
+        pageTitle = mk(15, FW_SEMIBOLD);
+        subtitle  = mk(9,  FW_NORMAL);
+        section   = mk(10, FW_SEMIBOLD);
+        label     = mk(9,  FW_SEMIBOLD);
+        button    = mk(9,  FW_SEMIBOLD);
+        badge     = mk(8,  FW_SEMIBOLD);
+        nav       = mk(10, FW_NORMAL);
+        navActive = mk(10, FW_SEMIBOLD);
+    }
+};
+
+inline int Scale(int v, int dpi) { return MulDiv(v, dpi, 96); }
+
+inline Gdiplus::Color ToGdip(COLORREF c, BYTE a = 255) {
+    return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+
+inline void ApplyFluentChrome(HWND hwnd, COLORREF caption = kCanvas) {
+    BOOL darkMode = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
+    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
+    COLORREF textCol = kTextPrimary;
+    DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &textCol, sizeof(textCol));
+    DWORD corner = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+}
+
+inline void AddRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
+    float d = r * 2.0f;
+    if (d > w) d = w;
+    if (d > h) d = h;
+    if (d <= 0.5f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+        return;
+    }
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+inline void DrawShieldGlyph(Gdiplus::Graphics& g, float x, float y, float size, bool withStatusDot, bool running) {
+    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+    Gdiplus::GraphicsPath shield;
+    float cx = x + size * 0.5f;
+    float top = y + size * 0.06f;
+    float shoulderY = y + size * 0.21f;
+    float bottom = y + size * 0.94f;
+    float left = x + size * 0.13f;
+    float right = x + size * 0.87f;
+
+    shield.StartFigure();
+    shield.AddLine(Gdiplus::PointF(cx, top), Gdiplus::PointF(right, shoulderY));
+    shield.AddBezier(Gdiplus::PointF(right, shoulderY),
+                     Gdiplus::PointF(right, y + size * 0.66f),
+                     Gdiplus::PointF(cx + size * 0.16f, y + size * 0.86f),
+                     Gdiplus::PointF(cx, bottom));
+    shield.AddBezier(Gdiplus::PointF(cx, bottom),
+                     Gdiplus::PointF(cx - size * 0.16f, y + size * 0.86f),
+                     Gdiplus::PointF(left, y + size * 0.66f),
+                     Gdiplus::PointF(left, shoulderY));
+    shield.AddLine(Gdiplus::PointF(left, shoulderY), Gdiplus::PointF(cx, top));
+    shield.CloseFigure();
+
+    Gdiplus::LinearGradientBrush grad(
+        Gdiplus::PointF(x, top), Gdiplus::PointF(x, bottom),
+        Gdiplus::Color(255, 59, 130, 246), Gdiplus::Color(255, 29, 78, 216));
+    g.FillPath(&grad, &shield);
+
+    Gdiplus::Pen rim(Gdiplus::Color(70, 255, 255, 255), max(1.0f, size * 0.035f));
+    g.DrawPath(&rim, &shield);
+
+    float fw = size * 0.44f;
+    float fh = size * 0.30f;
+    float fx = cx - fw * 0.5f;
+    float fy = y + size * 0.37f;
+    float tabW = fw * 0.42f;
+    float tabH = fh * 0.24f;
+    float r = max(1.0f, size * 0.045f);
+    Gdiplus::GraphicsPath folder;
+    folder.StartFigure();
+    folder.AddLine(fx + r, fy, fx + tabW - r, fy);
+    folder.AddLine(fx + tabW, fy, fx + tabW + tabH * 0.6f, fy + tabH);
+    folder.AddLine(fx + tabW + tabH * 0.6f, fy + tabH, fx + fw - r, fy + tabH);
+    folder.AddArc(fx + fw - r * 2, fy + tabH, r * 2, r * 2, 270.0f, 90.0f);
+    folder.AddArc(fx + fw - r * 2, fy + fh - r * 2, r * 2, r * 2, 0.0f, 90.0f);
+    folder.AddArc(fx, fy + fh - r * 2, r * 2, r * 2, 90.0f, 90.0f);
+    folder.AddArc(fx, fy, r * 2, r * 2, 180.0f, 90.0f);
+    folder.CloseFigure();
+
+    Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(245, 255, 255, 255));
+    g.FillPath(&whiteBrush, &folder);
+
+    if (withStatusDot) {
+        float dotD = size * 0.36f;
+        float dx = x + size - dotD - size * 0.02f;
+        float dy = y + size - dotD - size * 0.02f;
+        Gdiplus::SolidBrush halo(Gdiplus::Color(255, 255, 255, 255));
+        g.FillEllipse(&halo, dx - size * 0.05f, dy - size * 0.05f, dotD + size * 0.10f, dotD + size * 0.10f);
+        Gdiplus::SolidBrush dotBrush(running ? Gdiplus::Color(255, 16, 185, 129) : Gdiplus::Color(255, 239, 68, 68));
+        g.FillEllipse(&dotBrush, dx, dy, dotD, dotD);
+    }
+}
+
+inline HICON CreateShieldIcon(int size, bool withStatusDot, bool running) {
+    Gdiplus::Bitmap bmp(size, size, PixelFormat32bppPARGB);
+    {
+        Gdiplus::Graphics g(&bmp);
+        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+        DrawShieldGlyph(g, 0.0f, 0.0f, (float)size, withStatusDot, running);
+    }
+    HICON icon{};
+    bmp.GetHICON(&icon);
+    return icon;
+}
+
+inline void DrawCard(Gdiplus::Graphics& g, const RECT& r, int dpi) {
+    float x = (float)r.left;
+    float y = (float)r.top;
+    float w = (float)(r.right - r.left);
+    float h = (float)(r.bottom - r.top);
+    float rad = (float)Scale(11, dpi);
+
+    Gdiplus::GraphicsPath shadow;
+    AddRoundedRect(shadow, x, y + (float)Scale(2, dpi), w, h, rad);
+    Gdiplus::SolidBrush shadowBrush(Gdiplus::Color(12, 15, 23, 42));
+    g.FillPath(&shadowBrush, &shadow);
+
+    Gdiplus::GraphicsPath card;
+    AddRoundedRect(card, x, y, w - 1.0f, h - 1.0f, rad);
+    Gdiplus::SolidBrush fill(ToGdip(kCard));
+    g.FillPath(&fill, &card);
+    Gdiplus::Pen pen(ToGdip(kBorder), 1.0f);
+    g.DrawPath(&pen, &card);
+}
+
+inline void DrawInputFrame(Gdiplus::Graphics& g, const RECT& r, HWND editHwnd, int dpi) {
+    bool focused = (editHwnd && GetFocus() == editHwnd);
+    bool enabled = (editHwnd && IsWindowEnabled(editHwnd));
+    float x = (float)r.left;
+    float y = (float)r.top;
+    float w = (float)(r.right - r.left);
+    float h = (float)(r.bottom - r.top);
+    float rad = (float)Scale(7, dpi);
+
+    if (focused && enabled) {
+        Gdiplus::GraphicsPath halo;
+        AddRoundedRect(halo, x - 2.0f, y - 2.0f, w + 3.0f, h + 3.0f, rad + 1.5f);
+        Gdiplus::Pen haloPen(Gdiplus::Color(40, 37, 99, 235), 2.5f);
+        g.DrawPath(&haloPen, &halo);
+    }
+
+    Gdiplus::GraphicsPath box;
+    AddRoundedRect(box, x, y, w - 1.0f, h - 1.0f, rad);
+    Gdiplus::SolidBrush bg(ToGdip(enabled ? kCard : kDisabledBg));
+    g.FillPath(&bg, &box);
+
+    Gdiplus::Pen border(
+        focused && enabled ? ToGdip(kAccent) : ToGdip(enabled ? kInputBorder : kBorder),
+        focused && enabled ? 1.5f : 1.0f);
+    g.DrawPath(&border, &box);
+}
+
+inline void DrawTableFrame(Gdiplus::Graphics& g, const RECT& r, int dpi) {
+    float x = (float)r.left;
+    float y = (float)r.top;
+    float w = (float)(r.right - r.left);
+    float h = (float)(r.bottom - r.top);
+    Gdiplus::GraphicsPath box;
+    AddRoundedRect(box, x, y, w - 1.0f, h - 1.0f, (float)Scale(8, dpi));
+    Gdiplus::SolidBrush bg(ToGdip(kCard));
+    g.FillPath(&bg, &box);
+    Gdiplus::Pen border(ToGdip(kBorder), 1.0f);
+    g.DrawPath(&border, &box);
+}
+
+inline void DrawTextAt(HDC dc, HFONT font, COLORREF color, int x, int y, const std::wstring& text, int dpi, int maxW = 0) {
+    HGDIOBJ old = SelectObject(dc, font);
+    SetTextColor(dc, color);
+    if (maxW > 0) {
+        RECT r{x, y, x + maxW, y + Scale(32, dpi)};
+        DrawTextW(dc, text.c_str(), (int)text.size(), &r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        TextOutW(dc, x, y, text.c_str(), (int)text.size());
+    }
+    SelectObject(dc, old);
+}
+
+inline void DrawSectionTitle(HDC dc, Gdiplus::Graphics& g, HFONT font, int x, int y, const std::wstring& title, int dpi) {
+    Gdiplus::GraphicsPath pill;
+    AddRoundedRect(pill, (float)x, (float)(y + Scale(2, dpi)), (float)Scale(3, dpi), (float)Scale(15, dpi), (float)Scale(2, dpi));
+    Gdiplus::SolidBrush accent(ToGdip(kAccent));
+    g.FillPath(&accent, &pill);
+    DrawTextAt(dc, font, kTextPrimary, x + Scale(10, dpi), y, title, dpi);
+}
+
+inline void DrawPill(HDC dc, Gdiplus::Graphics& g, HFONT font, int x, int y, int h,
+                     COLORREF fill, COLORREF border, COLORREF dot, COLORREF textCol,
+                     const std::wstring& label, int dpi, bool withDot = true) {
+    HGDIOBJ oldF = SelectObject(dc, font);
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, label.c_str(), (int)label.size(), &sz);
+    SelectObject(dc, oldF);
+
+    int padL = withDot ? Scale(24, dpi) : Scale(11, dpi);
+    int padR = Scale(11, dpi);
+    int w = sz.cx + padL + padR;
+
+    Gdiplus::GraphicsPath pill;
+    AddRoundedRect(pill, (float)x, (float)y, (float)w - 1.0f, (float)h - 1.0f, (float)h * 0.5f);
+    Gdiplus::SolidBrush fb(ToGdip(fill));
+    g.FillPath(&fb, &pill);
+    Gdiplus::Pen bp(ToGdip(border), 1.0f);
+    g.DrawPath(&bp, &pill);
+
+    if (withDot) {
+        float d = (float)Scale(7, dpi);
+        float dx = (float)(x + Scale(11, dpi));
+        float dy = (float)y + ((float)h - d) * 0.5f;
+        Gdiplus::SolidBrush halo(ToGdip(dot, 55));
+        g.FillEllipse(&halo, dx - 2.0f, dy - 2.0f, d + 4.0f, d + 4.0f);
+        Gdiplus::SolidBrush db(ToGdip(dot));
+        g.FillEllipse(&db, dx, dy, d, d);
+    }
+
+    RECT tr{x + padL, y, x + w - padR + Scale(2, dpi), y + h};
+    oldF = SelectObject(dc, font);
+    SetTextColor(dc, textCol);
+    DrawTextW(dc, label.c_str(), (int)label.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, oldF);
+}
+
+inline int MeasureSingleLineHeight(HWND hwnd, HFONT font) {
+    HDC dc = GetDC(hwnd);
+    HGDIOBJ old = SelectObject(dc, font);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(hwnd, dc);
+    return tm.tmHeight;
+}
+
+inline void SetListViewRowHeight(HWND lv, int rowHeightPx) {
+    HIMAGELIST img = ImageList_Create(1, max(18, rowHeightPx), ILC_COLOR32, 1, 1);
+    if (img) {
+        HIMAGELIST old = ListView_SetImageList(lv, img, LVSIL_SMALL);
+        if (old) ImageList_Destroy(old);
+    }
+}
+
+inline std::unordered_map<HWND, BtnMeta>& ButtonRegistry() {
+    static std::unordered_map<HWND, BtnMeta> reg;
+    return reg;
+}
+
+inline LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    auto& reg = ButtonRegistry();
+    auto it = reg.find(hwnd);
+    switch (msg) {
+    case WM_MOUSEMOVE:
+        if (it != reg.end() && !it->second.hovered) {
+            it->second.hovered = true;
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (it != reg.end() && it->second.hovered) {
+            it->second.hovered = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    case WM_SETCURSOR:
+        if (IsWindowEnabled(hwnd)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_NCDESTROY:
+        reg.erase(hwnd);
+        RemoveWindowSubclass(hwnd, ButtonSubclassProc, 1);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+inline HWND CreateFluentButton(HWND parent, HINSTANCE instance, const wchar_t* caption, int id,
+                               BtnKind kind, COLORREF parentBg, HFONT font, int dpi) {
+    HWND hwnd = CreateWindowExW(0, L"BUTTON", caption, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+        0, 0, 10, 10, parent, (HMENU)(INT_PTR)id, instance, nullptr);
+    SendMessageW(hwnd, WM_SETFONT, (WPARAM)font, TRUE);
+    ButtonRegistry()[hwnd] = BtnMeta{kind, parentBg, font, dpi, false};
+    SetWindowSubclass(hwnd, ButtonSubclassProc, 1, 0);
+    return hwnd;
+}
+
+inline void UpdateButtonStyle(HWND hwnd, HFONT font, int dpi) {
+    auto& reg = ButtonRegistry();
+    if (auto it = reg.find(hwnd); it != reg.end()) {
+        it->second.font = font;
+        it->second.dpi = dpi;
+    }
+    SendMessageW(hwnd, WM_SETFONT, (WPARAM)font, TRUE);
+}
+
+inline void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
+    HWND hwnd = dis->hwndItem;
+    RECT rc = dis->rcItem;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    BtnMeta meta{};
+    auto& reg = ButtonRegistry();
+    if (auto it = reg.find(hwnd); it != reg.end()) meta = it->second;
+
+    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
+    bool focused  = (dis->itemState & ODS_FOCUS) != 0 && (dis->itemState & ODS_NOFOCUSRECT) == 0;
+    bool hovered  = meta.hovered && !disabled;
+
+    COLORREF fill{}, border{}, text{};
+    switch (meta.kind) {
+    case BtnKind::Primary:
+        if (disabled)     { fill = RGB(219, 234, 254); border = RGB(191, 219, 254); text = RGB(59, 130, 246); }
+        else if (pressed) { fill = RGB(30, 64, 175);   border = RGB(30, 64, 175);   text = RGB(255, 255, 255); }
+        else if (hovered) { fill = RGB(29, 78, 216);   border = RGB(29, 78, 216);   text = RGB(255, 255, 255); }
+        else              { fill = RGB(37, 99, 235);   border = RGB(37, 99, 235);   text = RGB(255, 255, 255); }
+        break;
+    case BtnKind::Success:
+        if (disabled)     { fill = RGB(209, 250, 229); border = RGB(167, 243, 208); text = RGB(16, 155, 110); }
+        else if (pressed) { fill = RGB(6, 95, 70);     border = RGB(6, 95, 70);     text = RGB(255, 255, 255); }
+        else if (hovered) { fill = RGB(4, 120, 87);    border = RGB(4, 120, 87);    text = RGB(255, 255, 255); }
+        else              { fill = RGB(5, 150, 105);   border = RGB(5, 150, 105);   text = RGB(255, 255, 255); }
+        break;
+    case BtnKind::Tinted:
+        if (disabled)     { fill = RGB(241, 245, 249); border = RGB(226, 232, 240); text = RGB(148, 163, 184); }
+        else if (pressed) { fill = RGB(191, 219, 254); border = RGB(147, 197, 253); text = RGB(30, 64, 175); }
+        else if (hovered) { fill = RGB(219, 234, 254); border = RGB(147, 197, 253); text = RGB(29, 78, 216); }
+        else              { fill = RGB(239, 246, 255); border = RGB(191, 219, 254); text = RGB(29, 78, 216); }
+        break;
+    case BtnKind::Danger:
+        if (disabled)     { fill = RGB(254, 242, 242); border = RGB(254, 202, 202); text = RGB(248, 113, 113); }
+        else if (pressed) { fill = RGB(185, 28, 28);   border = RGB(185, 28, 28);   text = RGB(255, 255, 255); }
+        else if (hovered) { fill = RGB(220, 38, 38);   border = RGB(220, 38, 38);   text = RGB(255, 255, 255); }
+        else              { fill = RGB(254, 242, 242); border = RGB(252, 165, 165); text = RGB(220, 38, 38); }
+        break;
+    case BtnKind::Secondary:
+    default:
+        if (disabled)     { fill = RGB(248, 250, 252); border = RGB(226, 232, 240); text = RGB(148, 163, 184); }
+        else if (pressed) { fill = RGB(241, 245, 249); border = RGB(148, 163, 184); text = RGB(15, 23, 42); }
+        else if (hovered) { fill = RGB(248, 250, 252); border = RGB(148, 163, 184); text = RGB(15, 23, 42); }
+        else              { fill = RGB(255, 255, 255); border = RGB(203, 213, 225); text = RGB(30, 41, 59); }
+        break;
+    }
+
+    HDC mem = CreateCompatibleDC(dis->hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(dis->hDC, w, h);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
+    HBRUSH bgBrush = CreateSolidBrush(meta.parentBg);
+    RECT local{0, 0, w, h};
+    FillRect(mem, &local, bgBrush);
+    DeleteObject(bgBrush);
+
+    {
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        float radius = (float)Scale(7, meta.dpi);
+        Gdiplus::GraphicsPath path;
+        AddRoundedRect(path, 0.5f, 0.5f, (float)w - 1.5f, (float)h - 1.5f, radius);
+
+        Gdiplus::SolidBrush fillBrush(ToGdip(fill));
+        g.FillPath(&fillBrush, &path);
+
+        Gdiplus::Pen borderPen(ToGdip(border), 1.0f);
+        g.DrawPath(&borderPen, &path);
+
+        if (focused && !disabled) {
+            Gdiplus::GraphicsPath focusPath;
+            AddRoundedRect(focusPath, 2.0f, 2.0f, (float)w - 4.5f, (float)h - 4.5f, max(2.0f, radius - 1.5f));
+            Gdiplus::Pen focusPen(Gdiplus::Color(145, 37, 99, 235), 1.5f);
+            g.DrawPath(&focusPen, &focusPath);
+        }
+    }
+
+    int len = GetWindowTextLengthW(hwnd);
+    std::wstring caption(len + 1, L'\0');
+    GetWindowTextW(hwnd, caption.data(), len + 1);
+    caption.resize(len);
+
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, text);
+    HGDIOBJ oldFont = SelectObject(mem, meta.font);
+    if (pressed) OffsetRect(&local, 0, 1);
+    DrawTextW(mem, caption.c_str(), (int)caption.size(), &local, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(mem, oldFont);
+
+    BitBlt(dis->hDC, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+inline void GetStatusColors(int tone, COLORREF& fill, COLORREF& border, COLORREF& dot, COLORREF& text) {
+    switch (tone) {
+    case 1: fill = RGB(236, 253, 245); border = RGB(167, 243, 208); dot = RGB(16, 185, 129);  text = RGB(6, 95, 70);   break;
+    case 2: fill = RGB(255, 251, 235); border = RGB(253, 230, 138); dot = RGB(245, 158, 11);  text = RGB(146, 64, 14); break;
+    case 3: fill = RGB(254, 242, 242); border = RGB(254, 202, 202); dot = RGB(239, 68, 68);   text = RGB(153, 27, 27); break;
+    default: fill = RGB(241, 245, 249); border = RGB(203, 213, 225); dot = RGB(100, 116, 139); text = RGB(71, 85, 105); break;
+    }
+}
+
+} // namespace ui

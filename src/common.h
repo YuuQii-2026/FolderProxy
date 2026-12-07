@@ -28,9 +28,26 @@ std::string Download(const std::wstring& url);
 void Log(const std::string& message);
 struct Settings {
     std::string subscription, selected;
+    struct Source {
+        std::string id, name, kind, location, body; // kind: https or file; body is the encrypted cached snapshot.
+    };
+    std::vector<Source> sources;
     std::vector<std::string> folders, suffixes, keywords;
+    struct Policy {
+        std::string name;
+        std::string action; // block, proxy, direct
+        std::string node; // Empty keeps the profile default for migrated policies.
+        std::vector<std::string> folders, suffixes, keywords, ips;
+    };
+    std::vector<Policy> policies;
 };
 Settings ReadSettings(const fs::path& dir);
+Settings ParseSettings(const YAML::Node& root);
+std::string MergeSources(const std::vector<Settings::Source>& sources);
+std::string ResolveSources(Settings& settings, const fs::path& dir, bool refresh);
+std::string SourceNodeKey(const Settings::Source& source, const std::string& name);
+std::wstring NodeLabel(const Settings& settings, const std::string& key);
+bool ManageSources(HWND owner, Settings& settings, HFONT font, int dpi);
 void SaveSettings(const fs::path& dir, const Settings& settings);
 std::vector<std::string> NodeNames(const std::string& subscription);
 std::string MakeConfig(const Settings& s, const std::string& subscription);
@@ -45,6 +62,7 @@ std::string GuardReport();
 UINT64 TunLuid();
 void RunService();
 void InstallService(const fs::path& sourceProfile);
+void PrepareServiceUpdate();
 void RemoveService();
 void RestartService();
 std::wstring ServiceState();

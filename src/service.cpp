@@ -123,6 +123,15 @@ static fs::path InstallDir() {
     if (!path[0]) GetEnvironmentVariableW(L"ProgramFiles", path, (DWORD)std::size(path));
     return fs::path(path) / L"FolderProxy";
 }
+void PrepareServiceUpdate() {
+    // Stop the old parser before writing a newer schema. Persistent filters stay installed.
+    auto scm = Manager(); ScHandle service{OpenServiceW(scm, ServiceName, SERVICE_ALL_ACCESS)};
+    if (!service) Check(GetLastError(), "Open service for program update");
+    Stop(service);
+    auto source = ExePath(), target = InstallDir() / L"FolderProxy.exe";
+    if (!fs::equivalent(source, target) && !CopyFileW(source.c_str(), target.c_str(), FALSE))
+        Check(GetLastError(), "Update service program (guard retained)");
+}
 static void CheckOtherCores() {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) Check(GetLastError(), "Check existing proxy cores");
