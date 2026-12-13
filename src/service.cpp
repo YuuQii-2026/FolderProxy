@@ -60,7 +60,6 @@ static void WINAPI ServiceMain(DWORD, LPWSTR*) {
     try {
         if (!stopEvent) Check(GetLastError(), "Create stop event");
         GuardInstall(ExeDir() / L"mihomo.exe");
-        CompileProfile(DataDir(), false);
         job = CreateJobObjectW(nullptr, nullptr);
         if (!job) Check(GetLastError(), "Create core job");
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
@@ -72,14 +71,30 @@ static void WINAPI ServiceMain(DWORD, LPWSTR*) {
             PROCESS_INFORMATION pi{};
             try {
                 GuardSetTun(0);
+                auto egressInterface = PhysicalEgressInterface();
+                const auto lan = CompileProfile(DataDir(), false);
+                LanPermit permit;
                 pi = StartCore(); Log("Core started, pid=" + std::to_string(pi.dwProcessId));
                 UINT64 allowed = 0;
+                ULONGLONG nextNetworkCheck = GetTickCount64() + 2000;
                 while (WaitForSingleObject(stopEvent, 250) != WAIT_OBJECT_0
                        && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT) {
                     UINT64 current = TunLuid();
-                    if (current != allowed) { GuardSetTun(current); allowed = current;
+                    if (current != allowed) {
+                        permit.Reset();
+                        GuardSetTun(current); allowed = current;
+                        if (current) permit.Refresh(lan);
                         Log(current ? "TUN authorized; physical egress remains blocked for applications" : "TUN unavailable; external traffic blocked"); }
+                    if (GetTickCount64() >= nextNetworkCheck) {
+                        if (PhysicalEgressInterface() != egressInterface) {
+                            Log("Physical default-route adapter changed; rebuilding core configuration");
+                            break;
+                        }
+                        if (current) permit.Refresh(lan);
+                        nextNetworkCheck = GetTickCount64() + 2000;
+                    }
                 }
+                permit.Reset();
                 GuardSetTun(0);
                 if (WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT) TerminateProcess(pi.hProcess, 0);
                 WaitForSingleObject(pi.hProcess, 5000); CloseHandle(pi.hProcess); pi.hProcess = nullptr;

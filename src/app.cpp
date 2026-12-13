@@ -1,5 +1,6 @@
 #include "common.h"
 #include "ui_style.h"
+#include "log_view.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <thread>
@@ -8,9 +9,12 @@
 #include <memory>
 #include <unordered_map>
 
-static HWND mainWindow{}, nodeCombo{}, sourceList{};
+static HWND mainWindow{}, nodeCombo{}, defaultActionCombo{}, connectionLogCheck{}, ipv6Check{}, sourceList{};
 static HWND btnRefresh{}, btnSources{}, btnSave{}, btnInstall{}, btnRecover{}, btnLogs{}, btnRemove{};
+static HWND btnFakeIp{}, btnLan{};
+static LanLink lanLink;
 static HWND policyList{}, btnPolicyAdd{}, btnPolicyEdit{}, btnPolicyDelete{}, btnPolicyUp{}, btnPolicyDown{};
+static HWND logList{}, logSearchEdit{}, logFilterCombo{}, btnLogPause{}, btnLogRefresh{}, btnLogClear{}, btnLogOpen{};
 static ui::FontSet fonts{};
 static HBRUSH brushCanvas{}, brushCard{}, brushDisabledEdit{};
 static HICON appIconBig{}, appIconSmall{}, trayIcon{};
@@ -23,42 +27,67 @@ static bool policyDragging{};
 static int policyDragIndex{-1};
 static std::vector<Settings::Policy> policies;
 static std::vector<Settings::Source> sources;
+static std::vector<std::string> fakeIpExclusions;
 static std::string legacySubscription;
+static std::string defaultAction{"direct"};
 static std::unordered_map<HWND, std::vector<std::string>> nodeChoices;
 static std::vector<HWND> actions;
 static int currentDpi = 96;
-static int activeTab = 0;   // 0=分流策略, 1=订阅与节点, 2=服务与保护
-static int hoveredNav = -1; // -1=none, 0..2=nav items, 3=status card
+static int activeTab = 0;   // 0=分流策略, 1=订阅与节点, 2=服务与保护, 3=连接日志
+static int hoveredNav = -1; // -1=none, 0..3=nav items, 4=status card
 static bool trackingMouse = false;
 static std::wstring statusText;
 static std::wstring badgeText;
 static std::wstring sourceSummaryText;
 static int statusTone = 0; // 0=neutral, 1=green, 2=amber, 3=red
+static std::vector<logview::Entry> allLogEntries;
+static std::vector<size_t> filteredLogIdx;
+static logview::FileStamp lastLogStamp{};
+static fs::path lastLogPath;
+static std::unordered_map<std::wstring, ULONGLONG> logViewOffsets;
+static bool logPaused = false;
+static bool logFileExists = false;
+static const wchar_t* ActionLabel(const std::string& action);
+static void RefreshLogs(bool force);
+static void ApplyLogFilter();
+static HANDLE guiInstance{};
+static constexpr wchar_t SettingsClass[] = L"FolderProxySettings";
 
 enum {ID_REFRESH=101, ID_ADD_FOLDER, ID_SAVE, ID_INSTALL, ID_REMOVE, ID_RECOVER, ID_LOGS, ID_SOURCES,
       ID_POLICY_ADD=301, ID_POLICY_EDIT, ID_POLICY_DELETE, ID_POLICY_UP, ID_POLICY_DOWN,
       ID_POLICY_EDITOR_SAVE=401, ID_POLICY_EDITOR_CANCEL, ID_POLICY_EDITOR_PICK,
+      ID_IPV6_TOGGLE=501, ID_FAKE_IP, ID_LAN_LINK,
+      ID_LOG_SEARCH=601, ID_LOG_FILTER, ID_LOG_PAUSE, ID_LOG_REFRESH, ID_LOG_CLEAR, ID_LOG_OPEN,
+      ID_LOG_CLEAR_VIEW=610, ID_LOG_SHOW_ALL, ID_LOG_CLEAR_DISK,
+      ID_LOG_DETAIL_COPY=620, ID_LOG_DETAIL_CLOSE,
       ID_TRAY_OPEN=201, ID_TRAY_RESTART, ID_TRAY_RESTORE, ID_TRAY_EXIT,
-      WM_TASK_DONE = WM_APP + 1, WM_TRAY = WM_APP + 2};
+      WM_TASK_DONE = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_SHOW_SETTINGS = WM_APP + 3};
 
 struct MainLayout {
     RECT sidebar{};
     RECT emblem{};
-    RECT navRect[3]{};
+    RECT navRect[4]{};
     RECT sideStatusCard{};
     RECT content{};
     RECT pageHeader{};
     // Tab 0: Policies
     RECT cardPolicies{};
     RECT policyFrame{};
+    RECT fallbackBar{};
     // Tab 1: Sources & Default Node
     RECT cardSources{};
     RECT sourceFrame{};
     RECT cardDefaultNode{};
     // Tab 2: Service & Protection
     RECT cardStatus{};
+    RECT cardOptions{};
+    RECT optionRow[2]{};
     RECT cardService{};
     RECT serviceRow[4]{};
+    // Tab 3: Connection Logs
+    RECT cardLogs{};
+    RECT logSearchFrame{};
+    RECT logFrame{};
 };
 
 static MainLayout layout{};
@@ -66,19 +95,29 @@ static MainLayout layout{};
 static int S(int v) { return ui::Scale(v, currentDpi); }
 
 static void ApplyFontsToControls() {
-    for (HWND h : {nodeCombo, policyList, sourceList}) {
+    for (HWND h : {nodeCombo, defaultActionCombo, policyList, sourceList, logList, logSearchEdit, logFilterCombo}) {
         if (h) SendMessageW(h, WM_SETFONT, (WPARAM)fonts.body, TRUE);
     }
     for (HWND h : {btnRefresh, btnSources, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
-                   btnSave, btnInstall, btnRecover, btnLogs, btnRemove}) {
+                   btnSave, btnInstall, btnRecover, btnLogs, btnRemove, btnFakeIp, btnLan, btnLogPause, btnLogRefresh, btnLogClear, btnLogOpen}) {
         if (h) ui::UpdateButtonStyle(h, fonts.button, currentDpi);
+    }
+    for (HWND h : {connectionLogCheck, ipv6Check}) {
+        if (h) ui::UpdateToggleStyle(h, fonts.subtitle, currentDpi);
     }
     if (nodeCombo) {
         SendMessageW(nodeCombo, CB_SETITEMHEIGHT, (WPARAM)-1, S(28));
         SendMessageW(nodeCombo, CB_SETITEMHEIGHT, 0, S(24));
     }
+    for (HWND cb : {defaultActionCombo, logFilterCombo}) {
+        if (cb) {
+            SendMessageW(cb, CB_SETITEMHEIGHT, (WPARAM)-1, S(26));
+            SendMessageW(cb, CB_SETITEMHEIGHT, 0, S(24));
+        }
+    }
     if (policyList) ui::SetListViewRowHeight(policyList, S(34));
     if (sourceList) ui::SetListViewRowHeight(sourceList, S(32));
+    if (logList)    ui::SetListViewRowHeight(logList,    S(32));
 }
 
 static void RefreshStatusBadge() {
@@ -120,9 +159,10 @@ static void UpdateTabVisibility() {
     auto show = [](std::initializer_list<HWND> list, bool vis) {
         for (HWND h : list) if (h) ShowWindow(h, vis ? SW_SHOW : SW_HIDE);
     };
-    show({policyList, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown}, activeTab == 0);
+    show({policyList, defaultActionCombo, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown}, activeTab == 0);
     show({sourceList, btnSources, btnRefresh, nodeCombo}, activeTab == 1);
-    show({btnInstall, btnRecover, btnLogs, btnRemove}, activeTab == 2);
+    show({btnInstall, btnRecover, btnLogs, btnRemove, btnFakeIp, btnLan, connectionLogCheck, ipv6Check}, activeTab == 2);
+    show({logList, logSearchEdit, logFilterCombo, btnLogPause, btnLogRefresh, btnLogClear, btnLogOpen}, activeTab == 3);
 }
 
 static void ResizePolicyColumns() {
@@ -155,6 +195,23 @@ static void ResizeSourceColumns() {
     ListView_SetColumnWidth(sourceList, 3, wLoc);
 }
 
+static void ResizeLogColumns() {
+    if (!logList) return;
+    RECT rc{}; GetClientRect(logList, &rc);
+    int totalW = max(S(460), (int)(rc.right - rc.left) - S(4));
+    int wTime  = S(74);
+    int wProto = S(58);
+    int rem    = max(S(300), totalW - wTime - wProto);
+    int wTarget = (rem * 38) / 100;
+    int wRule   = (rem * 30) / 100;
+    int wOut    = max(S(110), rem - wTarget - wRule);
+    ListView_SetColumnWidth(logList, 0, wTime);
+    ListView_SetColumnWidth(logList, 1, wProto);
+    ListView_SetColumnWidth(logList, 2, wTarget);
+    ListView_SetColumnWidth(logList, 3, wRule);
+    ListView_SetColumnWidth(logList, 4, wOut);
+}
+
 static void UpdateLayout(int clientW, int clientH) {
     int sideW = S(196);
     layout.sidebar = {0, 0, sideW, clientH};
@@ -162,7 +219,7 @@ static void UpdateLayout(int clientW, int clientH) {
     layout.emblem = {S(18), S(20), S(18) + emblemSz, S(20) + emblemSz};
 
     int navX = S(12), navW = sideW - S(24), navH = S(40), navY = S(78), navGap = S(6);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         layout.navRect[i] = {navX, navY + i * (navH + navGap), navX + navW, navY + i * (navH + navGap) + navH};
     }
 
@@ -185,32 +242,53 @@ static void UpdateLayout(int clientW, int clientH) {
     layout.cardPolicies = {contentX, bodyTop, contentX + contentW, bodyBottom};
     int tbH = S(32);
     int tbY = layout.cardPolicies.top + S(15);
-    layout.policyFrame = {contentX + P, tbY + tbH + S(12), contentX + contentW - P, layout.cardPolicies.bottom - P};
+    layout.fallbackBar = {contentX + P, layout.cardPolicies.bottom - S(54), contentX + contentW - P, layout.cardPolicies.bottom - S(8)};
+    layout.policyFrame = {contentX + P, tbY + tbH + S(12), contentX + contentW - P, layout.fallbackBar.top - S(10)};
 
     // Tab 1: Sources & Default Node
     int cardNodeH = S(116);
-    int cardGap = S(14);
+    int cardGap = S(12);
     layout.cardDefaultNode = {contentX, bodyBottom - cardNodeH, contentX + contentW, bodyBottom};
     layout.cardSources = {contentX, bodyTop, contentX + contentW, max<int>(bodyTop + S(160), layout.cardDefaultNode.top - cardGap)};
     layout.sourceFrame = {contentX + P, layout.cardSources.top + S(54), contentX + contentW - P, layout.cardSources.bottom - P};
 
-    // Tab 2: Service & Protection
-    int cardStatusH = S(120);
+    // Tab 2: Service & Protection (3 cards: Status + Options + Service Actions)
+    int cardStatusH = S(106);
     layout.cardStatus = {contentX, bodyTop, contentX + contentW, bodyTop + cardStatusH};
-    int cardSvcTop = layout.cardStatus.bottom + cardGap;
-    int rowH = S(64);
-    int cardSvcH = S(48) + rowH * 4 + S(12);
+
+    int cardOptTop = layout.cardStatus.bottom + cardGap;
+    int cardOptH = S(132);
+    layout.cardOptions = {contentX, cardOptTop, contentX + contentW, cardOptTop + cardOptH};
+    int optInnerTop = layout.cardOptions.top + S(42);
+    int optRowH = (layout.cardOptions.bottom - S(8) - optInnerTop) / 2;
+    for (int i = 0; i < 2; ++i) {
+        int ry = optInnerTop + i * optRowH;
+        layout.optionRow[i] = {contentX + P, ry, contentX + contentW - P, ry + optRowH};
+    }
+
+    int cardSvcTop = layout.cardOptions.bottom + cardGap;
+    int cardSvcH = S(254);
     layout.cardService = {contentX, cardSvcTop, contentX + contentW, min<int>(bodyBottom, cardSvcTop + cardSvcH)};
-    int innerSvcH = max(S(180), (int)(layout.cardService.bottom - layout.cardService.top) - S(56));
+    int innerSvcTop = layout.cardService.top + S(42);
+    int innerSvcH = max(S(168), (int)(layout.cardService.bottom - S(8)) - innerSvcTop);
     int actualRowH = innerSvcH / 4;
     for (int i = 0; i < 4; ++i) {
-        int ry = layout.cardService.top + S(46) + i * actualRowH;
+        int ry = innerSvcTop + i * actualRowH;
         layout.serviceRow[i] = {contentX + P, ry, contentX + contentW - P, ry + actualRowH};
     }
 
+    // Tab 3: Connection Logs
+    layout.cardLogs = {contentX, bodyTop, contentX + contentW, bodyBottom};
+    int logTbY = layout.cardLogs.top + S(15);
+    int logTbH = S(32);
+    int wOpen = S(74), wClear = S(58), wRef = S(54), wPause = S(56), wFilter = S(130), lGap = S(6);
+    int rightToolsW = wFilter + wPause + wRef + wClear + wOpen + lGap * 5;
+    layout.logSearchFrame = {contentX + P, logTbY, max<int>(contentX + P + S(110), contentX + contentW - P - rightToolsW), logTbY + logTbH};
+    layout.logFrame = {contentX + P, logTbY + logTbH + S(12), contentX + contentW - P, layout.cardLogs.bottom - P};
+
     if (!btnSave) return;
 
-    HDWP hdwp = BeginDeferWindowPos(16);
+    HDWP hdwp = BeginDeferWindowPos(26);
     auto move = [&](HWND h, int x, int y, int w, int hgt) {
         if (!h) return;
         if (hdwp) hdwp = DeferWindowPos(hdwp, h, nullptr, x, y, max(1, w), max(1, hgt), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -228,6 +306,9 @@ static void UpdateLayout(int clientW, int clientH) {
     move(btnPolicyUp,     px, tbY, wBtn, tbH); px += wBtn + btnGap;
     move(btnPolicyDown,   px, tbY, wBtn, tbH);
     move(btnPolicyDelete, contentX + contentW - P - wBtn, tbY, wBtn, tbH);
+    int fbComboW = S(168);
+    int fbComboY = layout.fallbackBar.top + ((layout.fallbackBar.bottom - layout.fallbackBar.top) - S(32)) / 2;
+    move(defaultActionCombo, layout.fallbackBar.right - fbComboW, fbComboY, fbComboW, S(260));
     move(policyList, layout.policyFrame.left + S(2), layout.policyFrame.top + S(2),
          (layout.policyFrame.right - layout.policyFrame.left) - S(4),
          (layout.policyFrame.bottom - layout.policyFrame.top) - S(4));
@@ -243,7 +324,18 @@ static void UpdateLayout(int clientW, int clientH) {
     move(nodeCombo, contentX + P, layout.cardDefaultNode.top + S(66), contentW - P * 2, S(260));
 
     // Tab 2 controls
-    int svcBtnW = S(138), svcBtnH = S(34);
+    int togW = S(104), togH = S(28);
+    auto placeOptToggle = [&](int idx, HWND tog) {
+        RECT r = layout.optionRow[idx];
+        int ty = r.top + ((r.bottom - r.top) - togH) / 2;
+        move(tog, r.right - togW, ty, togW, togH);
+    };
+    placeOptToggle(0, connectionLogCheck);
+    placeOptToggle(1, ipv6Check);
+    move(btnLan, layout.cardOptions.right - P - S(268), layout.cardOptions.top + S(8), S(116), S(28));
+    move(btnFakeIp, layout.cardOptions.right - P - S(144), layout.cardOptions.top + S(8), S(144), S(28));
+
+    int svcBtnW = S(138), svcBtnH = S(32);
     int dangerBtnW = S(168);
     auto placeRowBtn = [&](int idx, HWND btn, int bw) {
         RECT r = layout.serviceRow[idx];
@@ -255,18 +347,35 @@ static void UpdateLayout(int clientW, int clientH) {
     placeRowBtn(2, btnLogs,    svcBtnW);
     placeRowBtn(3, btnRemove,  dangerBtnW);
 
+    // Tab 3 controls
+    int singleH = ui::MeasureSingleLineHeight(mainWindow, fonts.body);
+    int searchInnerY = layout.logSearchFrame.top + max(S(4), (logTbH - singleH) / 2);
+    move(logSearchEdit, layout.logSearchFrame.left + S(10), searchInnerY,
+         (layout.logSearchFrame.right - layout.logSearchFrame.left) - S(20), singleH + S(2));
+    int lx = layout.logSearchFrame.right + lGap;
+    move(logFilterCombo, lx, logTbY, wFilter, S(240)); lx += wFilter + lGap;
+    move(btnLogPause,    lx, logTbY, wPause,  logTbH); lx += wPause  + lGap;
+    move(btnLogRefresh,  lx, logTbY, wRef,    logTbH); lx += wRef    + lGap;
+    move(btnLogClear,    lx, logTbY, wClear,  logTbH); lx += wClear  + lGap;
+    move(btnLogOpen,     lx, logTbY, wOpen,   logTbH);
+    move(logList, layout.logFrame.left + S(2), layout.logFrame.top + S(2),
+         (layout.logFrame.right - layout.logFrame.left) - S(4),
+         (layout.logFrame.bottom - layout.logFrame.top) - S(4));
+
     if (hdwp) EndDeferWindowPos(hdwp);
     ResizePolicyColumns();
     ResizeSourceColumns();
+    ResizeLogColumns();
     InvalidateRect(mainWindow, nullptr, FALSE);
 }
 
 static void SelectTab(int tab) {
-    if (tab < 0 || tab > 2 || tab == activeTab) return;
+    if (tab < 0 || tab > 3 || tab == activeTab) return;
     activeTab = tab;
     UpdateTabVisibility();
     RECT rc{}; GetClientRect(mainWindow, &rc);
     UpdateLayout(rc.right - rc.left, rc.bottom - rc.top);
+    if (activeTab == 3) RefreshLogs(true);
 }
 
 static void DrawNavIcon(Gdiplus::Graphics& g, int index, float x, float y, float sz, COLORREF col) {
@@ -291,7 +400,7 @@ static void DrawNavIcon(Gdiplus::Graphics& g, int index, float x, float y, float
         g.DrawEllipse(&pen, x + pad, y + pad, d, d);
         g.DrawEllipse(&pen, x + sz * 0.30f, y + pad, sz * 0.40f, d);
         g.DrawLine(&pen, x + pad, y + sz * 0.50f, x + sz - pad, y + sz * 0.50f);
-    } else {
+    } else if (index == 2) {
         // Shield check icon
         float cx = x + sz * 0.50f;
         Gdiplus::GraphicsPath sp;
@@ -309,6 +418,14 @@ static void DrawNavIcon(Gdiplus::Graphics& g, int index, float x, float y, float
         g.DrawPath(&pen, &sp);
         g.DrawLine(&pen, x + sz * 0.33f, y + sz * 0.51f, x + sz * 0.46f, y + sz * 0.64f);
         g.DrawLine(&pen, x + sz * 0.46f, y + sz * 0.64f, x + sz * 0.68f, y + sz * 0.40f);
+    } else {
+        // Connection log / document lines icon
+        Gdiplus::GraphicsPath doc;
+        ui::AddRoundedRect(doc, x + sz * 0.14f, y + sz * 0.10f, sz * 0.72f, sz * 0.80f, sz * 0.14f);
+        g.DrawPath(&pen, &doc);
+        g.DrawLine(&pen, x + sz * 0.30f, y + sz * 0.34f, x + sz * 0.70f, y + sz * 0.34f);
+        g.DrawLine(&pen, x + sz * 0.30f, y + sz * 0.52f, x + sz * 0.70f, y + sz * 0.52f);
+        g.DrawLine(&pen, x + sz * 0.30f, y + sz * 0.70f, x + sz * 0.54f, y + sz * 0.70f);
     }
 }
 
@@ -346,8 +463,8 @@ static void PaintMainWindow(HWND hwnd) {
         ui::DrawTextAt(mem, fonts.badge, ui::kTextMuted, layout.emblem.right + S(10), S(40), L"目录分流代理", currentDpi);
 
         // Sidebar navigation items
-        const wchar_t* navLabels[3] = {L"分流策略", L"订阅与节点", L"服务与保护"};
-        for (int i = 0; i < 3; ++i) {
+        const wchar_t* navLabels[4] = {L"分流策略", L"订阅与节点", L"服务与保护", L"连接日志"};
+        for (int i = 0; i < 4; ++i) {
             RECT r = layout.navRect[i];
             bool active = (activeTab == i);
             bool hover  = (hoveredNav == i);
@@ -381,9 +498,9 @@ static void PaintMainWindow(HWND hwnd) {
             RECT r = layout.sideStatusCard;
             Gdiplus::GraphicsPath sp;
             ui::AddRoundedRect(sp, (float)r.left, (float)r.top, (float)(r.right - r.left) - 1.0f, (float)(r.bottom - r.top) - 1.0f, (float)S(9));
-            Gdiplus::SolidBrush sf(ui::ToGdip(hoveredNav == 3 ? RGB(241, 245, 249) : ui::kCard));
+            Gdiplus::SolidBrush sf(ui::ToGdip(hoveredNav == 4 ? RGB(241, 245, 249) : ui::kCard));
             g.FillPath(&sf, &sp);
-            Gdiplus::Pen sb(ui::ToGdip(hoveredNav == 3 ? ui::kInputBorder : ui::kBorder), 1.0f);
+            Gdiplus::Pen sb(ui::ToGdip(hoveredNav == 4 ? ui::kInputBorder : ui::kBorder), 1.0f);
             g.DrawPath(&sb, &sp);
 
             float d = (float)S(8);
@@ -419,6 +536,23 @@ static void PaintMainWindow(HWND hwnd) {
 
             ui::DrawCard(g, layout.cardPolicies, currentDpi);
             ui::DrawTableFrame(g, layout.policyFrame, currentDpi);
+
+            // Default fallback strip inside policy card
+            Gdiplus::Pen fbLine(ui::ToGdip(RGB(241, 245, 249)), 1.0f);
+            g.DrawLine(&fbLine, (float)layout.fallbackBar.left, (float)layout.fallbackBar.top,
+                       (float)layout.fallbackBar.right, (float)layout.fallbackBar.top);
+            int fbMidY = layout.fallbackBar.top + (layout.fallbackBar.bottom - layout.fallbackBar.top) / 2;
+            int pillH = S(24);
+            ui::DrawPill(mem, g, fonts.badge, layout.fallbackBar.left, fbMidY - pillH / 2, pillH,
+                         RGB(241, 245, 249), ui::kBorder, ui::kTextMuted, ui::kTextLabel, L"兜底动作", currentDpi, false);
+            int descX = layout.fallbackBar.left + S(78);
+            int descW = max(S(100), (int)(layout.fallbackBar.right - S(180)) - descX);
+            RECT descRc{descX, layout.fallbackBar.top, descX + descW, layout.fallbackBar.bottom};
+            HGDIOBJ oldDF = SelectObject(mem, fonts.subtitle);
+            SetTextColor(mem, ui::kTextMuted);
+            std::wstring fbDesc = L"未命中以上任何策略的流量将按右侧动作处理";
+            DrawTextW(mem, fbDesc.c_str(), (int)fbDesc.size(), &descRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(mem, oldDF);
         } else if (activeTab == 1) {
             ui::DrawTextAt(mem, fonts.pageTitle, ui::kTextPrimary, cx, layout.pageHeader.top, L"订阅与节点", currentDpi);
             ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, cx, layout.pageHeader.top + S(31),
@@ -438,7 +572,7 @@ static void PaintMainWindow(HWND hwnd) {
             ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, sx, layout.cardDefaultNode.top + S(41),
                            L"用于旧配置兼容与通用 DNS 解析；连接失败不会回退直连，每条代理策略也可另选专属节点",
                            currentDpi, (layout.cardDefaultNode.right - layout.cardDefaultNode.left) - S(36));
-        } else {
+        } else if (activeTab == 2) {
             ui::DrawTextAt(mem, fonts.pageTitle, ui::kTextPrimary, cx, layout.pageHeader.top, L"服务与保护", currentDpi);
             ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, cx, layout.pageHeader.top + S(31),
                            L"开机自动启动 Windows 服务与持久 / 启动期 WFP 断网保护", currentDpi, cw);
@@ -447,20 +581,20 @@ static void PaintMainWindow(HWND hwnd) {
             ui::DrawCard(g, layout.cardStatus, currentDpi);
             int sx = layout.cardStatus.left + S(18);
             int sw = (layout.cardStatus.right - layout.cardStatus.left) - S(36);
-            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardStatus.top + S(16), L"运行状态", currentDpi);
+            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardStatus.top + S(13), L"运行状态", currentDpi);
 
-            float d = (float)S(10);
+            float d = (float)S(9);
             float dx = (float)(sx + S(2));
-            float dy = (float)(layout.cardStatus.top + S(47));
+            float dy = (float)(layout.cardStatus.top + S(42));
             Gdiplus::SolidBrush halo(ui::ToGdip(bDot, 55));
             g.FillEllipse(&halo, dx - 3.0f, dy - 3.0f, d + 6.0f, d + 6.0f);
             Gdiplus::SolidBrush fill(ui::ToGdip(bDot));
             g.FillEllipse(&fill, dx, dy, d, d);
-            ui::DrawTextAt(mem, fonts.label, ui::kTextPrimary, sx + S(20), layout.cardStatus.top + S(43),
+            ui::DrawTextAt(mem, fonts.label, ui::kTextPrimary, sx + S(19), layout.cardStatus.top + S(38),
                            statusText, currentDpi, sw - S(22));
 
             // Protection notice strip inside card
-            RECT nBar{sx, layout.cardStatus.top + S(74), sx + sw, layout.cardStatus.top + S(104)};
+            RECT nBar{sx, layout.cardStatus.top + S(65), sx + sw, layout.cardStatus.top + S(93)};
             Gdiplus::GraphicsPath np;
             ui::AddRoundedRect(np, (float)nBar.left, (float)nBar.top, (float)(nBar.right - nBar.left) - 1.0f, (float)(nBar.bottom - nBar.top) - 1.0f, (float)S(7));
             Gdiplus::SolidBrush nf(ui::ToGdip(ui::kAccentSoft));
@@ -470,13 +604,34 @@ static void PaintMainWindow(HWND hwnd) {
             RECT ntr{nBar.left + S(12), nBar.top, nBar.right - S(12), nBar.bottom};
             HGDIOBJ oldNF = SelectObject(mem, fonts.subtitle);
             SetTextColor(mem, RGB(30, 64, 175));
-            std::wstring notice = L"未命中规则的流量由内核直连；内核不可用时整机暂停外网。关闭窗口后服务继续运行。";
+            int fallback = defaultActionCombo ? (int)SendMessageW(defaultActionCombo, CB_GETCURSEL, 0, 0) : 0;
+            const std::string action = fallback == 1 ? "block" : fallback == 2 ? "proxy" : "direct";
+            std::wstring notice = L"未命中规则的流量：" + std::wstring(ActionLabel(action)) +
+                L"；内核不可用时整机暂停外网。关闭窗口后服务继续运行。";
             DrawTextW(mem, notice.c_str(), (int)notice.size(), &ntr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(mem, oldNF);
 
+            // Runtime Options Card (Connection Log & IPv6 toggles)
+            ui::DrawCard(g, layout.cardOptions, currentDpi);
+            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardOptions.top + S(13), L"运行选项", currentDpi);
+            struct OptRowInfo { const wchar_t* title; const wchar_t* desc; };
+            const OptRowInfo optRows[2] = {
+                {L"记录连接明细", L"记录连接域名、命中规则与出口节点，便于排查分流问题"},
+                {L"启用 IPv6",   L"启用 IPv6 流量接管与路由（需当前物理网络支持 IPv6 默认路由）"},
+            };
+            Gdiplus::Pen divPen(ui::ToGdip(RGB(241, 245, 249)), 1.0f);
+            for (int i = 0; i < 2; ++i) {
+                RECT r = layout.optionRow[i];
+                if (i > 0) g.DrawLine(&divPen, (float)r.left, (float)r.top, (float)r.right, (float)r.top);
+                int textW = max(S(140), (int)(r.right - r.left) - S(120));
+                int midY = r.top + (r.bottom - r.top) / 2;
+                ui::DrawTextAt(mem, fonts.label, ui::kTextPrimary, r.left, midY - S(16), optRows[i].title, currentDpi, textW);
+                ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, r.left, midY + S(2), optRows[i].desc, currentDpi, textW);
+            }
+
             // Service Actions Card
             ui::DrawCard(g, layout.cardService, currentDpi);
-            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardService.top + S(16), L"服务与维护", currentDpi);
+            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardService.top + S(13), L"服务与维护", currentDpi);
 
             struct SvcRowInfo { const wchar_t* title; const wchar_t* desc; bool danger; };
             const SvcRowInfo rows[4] = {
@@ -485,17 +640,50 @@ static void PaintMainWindow(HWND hwnd) {
                 {L"打开数据目录",       L"查看本地加密配置文件、运行日志与诊断输出目录", false},
                 {L"解除保护并卸载服务", L"停止代理服务、清除系统 WFP 规则并恢复普通直连", true},
             };
-            Gdiplus::Pen divPen(ui::ToGdip(RGB(241, 245, 249)), 1.0f);
             for (int i = 0; i < 4; ++i) {
                 RECT r = layout.serviceRow[i];
                 if (i > 0) g.DrawLine(&divPen, (float)r.left, (float)r.top, (float)r.right, (float)r.top);
                 int textW = max(S(140), (int)(r.right - r.left) - S(186));
                 int midY = r.top + (r.bottom - r.top) / 2;
                 ui::DrawTextAt(mem, fonts.label, rows[i].danger ? RGB(185, 28, 28) : ui::kTextPrimary,
-                               r.left, midY - S(18), rows[i].title, currentDpi, textW);
+                               r.left, midY - S(16), rows[i].title, currentDpi, textW);
                 ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted,
                                r.left, midY + S(2), rows[i].desc, currentDpi, textW);
             }
+        } else {
+            // Tab 3: Connection Logs
+            ui::DrawTextAt(mem, fonts.pageTitle, ui::kTextPrimary, cx, layout.pageHeader.top, L"连接日志", currentDpi);
+            bool logOn = connectionLogCheck && SendMessageW(connectionLogCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            int filterSel = logFilterCombo ? (int)SendMessageW(logFilterCombo, CB_GETCURSEL, 0, 0) : 0;
+            std::wstring sub = (filterSel == 6)
+                ? L"后台服务事件 · 双击看详情 · 左键“清空”清屏，右键可恢复历史或清空文件"
+                : (logOn
+                    ? L"实时解析连接命中与告警（最新在前）· 双击看详情 · 右键“清空”可删磁盘日志"
+                    : L"当前未开启“记录连接明细”，仅显示告警 · 左键“清空”清屏，右键可清空文件");
+            COLORREF subCol = (filterSel != 6 && !logOn) ? RGB(180, 83, 9) : ui::kTextMuted;
+            ui::DrawTextAt(mem, fonts.subtitle, subCol, cx, layout.pageHeader.top + S(31), sub, currentDpi, cw - S(180));
+
+            bool isViewCleared = false;
+            if (auto it = logViewOffsets.find(lastLogPath.wstring()); it != logViewOffsets.end() && it->second > 0) isViewCleared = true;
+            std::wstring cntLabel = (filteredLogIdx.size() == allLogEntries.size())
+                ? (std::to_wstring(allLogEntries.size()) + L" 条记录")
+                : (std::to_wstring(filteredLogIdx.size()) + L" / " + std::to_wstring(allLogEntries.size()) + L" 条");
+            if (isViewCleared) cntLabel += L" · 仅新日志";
+            if (logPaused) cntLabel += L" · 已暂停";
+            HGDIOBJ oldF = SelectObject(mem, fonts.badge);
+            SIZE sz{}; GetTextExtentPoint32W(mem, cntLabel.c_str(), (int)cntLabel.size(), &sz);
+            SelectObject(mem, oldF);
+            int pillW = sz.cx + S(22);
+            ui::DrawPill(mem, g, fonts.badge, layout.pageHeader.right - pillW, layout.pageHeader.top + S(6), S(26),
+                         logPaused ? RGB(255, 251, 235) : ui::kAccentSoft,
+                         logPaused ? RGB(253, 230, 138) : ui::kAccentBorder,
+                         logPaused ? RGB(245, 158, 11)  : ui::kAccent,
+                         logPaused ? RGB(146, 64, 14)   : ui::kAccentDark,
+                         cntLabel, currentDpi, false);
+
+            ui::DrawCard(g, layout.cardLogs, currentDpi);
+            ui::DrawInputFrame(g, layout.logSearchFrame, logSearchEdit, currentDpi);
+            ui::DrawTableFrame(g, layout.logFrame, currentDpi);
         }
     }
 
@@ -547,6 +735,12 @@ static std::string ChosenNode(HWND combo) {
 }
 static Settings Gather() {
     Settings s; s.subscription = legacySubscription; s.selected = ChosenNode(nodeCombo);
+    int fallback = (int)SendMessageW(defaultActionCombo, CB_GETCURSEL, 0, 0);
+    s.defaultAction = fallback == 1 ? "block" : fallback == 2 ? "proxy" : "direct";
+    s.connectionLogging = connectionLogCheck && SendMessageW(connectionLogCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    s.ipv6Enabled = ipv6Check && SendMessageW(ipv6Check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    s.fakeIpExclusions = fakeIpExclusions;
+    s.lan = lanLink;
     s.sources = sources; s.policies = policies; return s;
 }
 static const wchar_t* ActionLabel(const std::string& action) {
@@ -639,6 +833,9 @@ static bool Installed() {
 static void Fill() {
     auto s = ReadSettings(profile);
     legacySubscription = s.subscription;
+    defaultAction = s.defaultAction;
+    fakeIpExclusions = s.fakeIpExclusions;
+    lanLink = s.lan;
     if (s.sources.empty() && fs::exists(profile / L"subscription.dat")) {
         Settings::Source source; source.id = "legacy"; source.name = Utf8(L"原有订阅"); source.kind = "https";
         source.location = s.subscription; source.body = ReadSecret(profile / L"subscription.dat");
@@ -649,6 +846,10 @@ static void Fill() {
     policies = s.policies;
     RefreshPolicies();
     PopulateNodes(nodeCombo, s, s.selected);
+    SendMessageW(defaultActionCombo, CB_SETCURSEL,
+        defaultAction == "block" ? 1 : defaultAction == "proxy" ? 2 : 0, 0);
+    SendMessageW(connectionLogCheck, BM_SETCHECK, s.connectionLogging ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(ipv6Check, BM_SETCHECK, s.ipv6Enabled ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 static void State() {
     auto s = ServiceState();
@@ -1057,12 +1258,428 @@ static void EditPolicy(int index) {
     }
 }
 
+// ============================================================================
+// Editable DNS exclusions, applied through the main Save and Apply action.
+// ============================================================================
+struct NetworkListEditor {
+    bool lan{};
+    HWND input{};
+};
+static LRESULT CALLBACK NetworkListEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* editor = reinterpret_cast<NetworkListEditor*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        editor = static_cast<NetworkListEditor*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)editor);
+    }
+    if (!editor) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+    case WM_CREATE: {
+        auto instance = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+        ui::ApplyFluentChrome(hwnd, ui::kCanvas);
+        auto label = [&](const wchar_t* text, int y, int height) {
+            HWND child = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE,
+                S(20), S(y), S(560), S(height), hwnd, nullptr, instance, nullptr);
+            SendMessageW(child, WM_SETFONT, (WPARAM)fonts.body, TRUE);
+        };
+        std::wstring text;
+        if (editor->lan) {
+            label(L"本机网卡 IPv4 和目标 IPv4 用空格分隔。只支持一对地址，清空可关闭。", 16, 24);
+            label(L"所有程序访问该设备的所有端口均跳过分流和拦截。仅限物理网卡直连。", 43, 24);
+            if (!lanLink.empty()) text = Wide(lanLink.local + " " + lanLink.remote);
+        } else {
+            label(L"每行一个域名。支持 *.example.com 和 +.example.com。", 16, 24);
+            label(L"排除项返回真实 IP，连接出口仍由分流策略决定。", 43, 24);
+            for (const auto& value : fakeIpExclusions) text += Wide(value) + L"\r\n";
+        }
+        editor->input = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", text.c_str(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+            S(20), S(78), S(560), S(228), hwnd, nullptr, instance, nullptr);
+        SendMessageW(editor->input, WM_SETFONT, (WPARAM)fonts.body, TRUE);
+        SendMessageW(editor->input, EM_SETLIMITTEXT, 300000, 0);
+        label(editor->lan ? L"示例  192.0.2.10 192.0.2.11　确认后点击主界面“保存并应用”。"
+                          : L"默认含微信本地登录域名。编辑完成后点击主界面“保存并应用”。", 315, 24);
+        HWND cancel = ui::CreateFluentButton(hwnd, instance, L"取消", IDCANCEL, ui::BtnKind::Secondary,
+            ui::kCanvas, fonts.button, currentDpi);
+        HWND accept = ui::CreateFluentButton(hwnd, instance, L"确定", IDOK, ui::BtnKind::Primary,
+            ui::kCanvas, fonts.button, currentDpi);
+        MoveWindow(cancel, S(372), S(351), S(96), S(32), TRUE);
+        MoveWindow(accept, S(484), S(351), S(96), S(32), TRUE);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) {
+            try {
+                if (editor->lan) {
+                    auto lines = Lines(editor->input);
+                    if (lines.size() > 1) throw std::runtime_error("专网直连只支持一行地址。");
+                    const auto candidate = ParseLanLink(lines.empty() ? "" : lines.front());
+                    if (!candidate.empty()) LanInterface(candidate);
+                    lanLink = candidate;
+                } else fakeIpExclusions = NormalizeFakeIpExclusions(Lines(editor->input));
+                DestroyWindow(hwnd);
+            } catch (const std::exception& e) {
+                MessageBoxW(hwnd, Wide(e.what()).c_str(), editor->lan ? L"专网直连" : L"fake-IP 排除项", MB_OK | MB_ICONWARNING);
+            }
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL) { DestroyWindow(hwnd); return 0; }
+        break;
+    case WM_DRAWITEM:
+        if (lp && ((const DRAWITEMSTRUCT*)lp)->CtlType == ODT_BUTTON) {
+            ui::DrawOwnerButton((const DRAWITEMSTRUCT*)lp);
+            return TRUE;
+        }
+        break;
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC)wp, TRANSPARENT);
+        SetTextColor((HDC)wp, ui::kTextPrimary);
+        return (LRESULT)brushCanvas;
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void EditNetworkList(bool lan) {
+    NetworkListEditor editor{lan};
+    auto instance = (HINSTANCE)GetWindowLongPtrW(mainWindow, GWLP_HINSTANCE);
+    WNDCLASSW cls{}; cls.lpfnWndProc = NetworkListEditorProc; cls.hInstance = instance;
+    cls.lpszClassName = L"FolderProxyNetworkListEditor";
+    cls.hCursor = LoadCursorW(nullptr, IDC_ARROW); cls.hbrBackground = brushCanvas;
+    RegisterClassW(&cls);
+    DWORD style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    RECT bounds{0, 0, S(600), S(403)}, owner{};
+    GetWindowRect(mainWindow, &owner);
+    AdjustWindowRectExForDpi(&bounds, style, FALSE, WS_EX_DLGMODALFRAME, currentDpi);
+    int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME, cls.lpszClassName, lan ? L"专网直连" : L"fake-IP 排除列表", style,
+        owner.left + (owner.right - owner.left - width) / 2,
+        owner.top + (owner.bottom - owner.top - height) / 2,
+        width, height, mainWindow, nullptr, instance, &editor);
+    if (!window) throw std::runtime_error("Cannot create network list editor");
+    EnableWindow(mainWindow, FALSE); ShowWindow(window, SW_SHOW); SetFocus(editor.input);
+    MSG message{};
+    while (IsWindow(window) && GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+    }
+    EnableWindow(mainWindow, TRUE); SetForegroundWindow(mainWindow);
+}
+
+// ============================================================================
+// Connection Log Viewer & Detail Dialog
+// ============================================================================
+static fs::path ActiveLogPath(bool& isServiceLog) {
+    int filterSel = logFilterCombo ? (int)SendMessageW(logFilterCombo, CB_GETCURSEL, 0, 0) : 0;
+    isServiceLog = (filterSel == 6);
+    const wchar_t* file = isServiceLog ? L"service.log" : L"core.log";
+    fs::path p = profile / file;
+    if (!previewMode && !fs::exists(p) && profile != DataDir()) {
+        fs::path dp = DataDir() / file;
+        if (fs::exists(dp)) return dp;
+    }
+    return p;
+}
+
+static void ApplyLogFilter() {
+    if (!logList) return;
+    int filterSel = logFilterCombo ? (int)SendMessageW(logFilterCombo, CB_GETCURSEL, 0, 0) : 0;
+    std::wstring query = logview::ToLowerW(logSearchEdit ? Text(logSearchEdit) : L"");
+    auto trimStart = query.find_first_not_of(L" \t\r\n");
+    if (trimStart == std::wstring::npos) query.clear();
+    else query = query.substr(trimStart, query.find_last_not_of(L" \t\r\n") - trimStart + 1);
+
+    filteredLogIdx.clear();
+    filteredLogIdx.reserve(allLogEntries.size());
+    for (size_t i = 0; i < allLogEntries.size(); ++i) {
+        const auto& e = allLogEntries[i];
+        bool ok = true;
+        if (filterSel == 1) ok = e.isConnection;
+        else if (filterSel == 2) ok = (e.kind == logview::Kind::Proxy);
+        else if (filterSel == 3) ok = (e.kind == logview::Kind::Direct);
+        else if (filterSel == 4) ok = (e.kind == logview::Kind::Block);
+        else if (filterSel == 5) ok = (e.kind == logview::Kind::Warn || e.kind == logview::Kind::Error);
+        if (ok && !query.empty()) {
+            ok = (e.searchKey.find(query) != std::wstring::npos);
+        }
+        if (ok) filteredLogIdx.push_back(i);
+    }
+
+    SendMessageW(logList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(logList);
+    for (size_t row = 0; row < filteredLogIdx.size(); ++row) {
+        const auto& e = allLogEntries[filteredLogIdx[row]];
+        std::wstring t = e.time;
+        LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = (int)row; item.pszText = t.data();
+        ListView_InsertItem(logList, &item);
+        SetCell(logList, (int)row, 1, e.proto);
+        SetCell(logList, (int)row, 2, e.target);
+        SetCell(logList, (int)row, 3, e.rule);
+        SetCell(logList, (int)row, 4, e.outbound);
+    }
+    SendMessageW(logList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(logList, nullptr, TRUE);
+    if (mainWindow && activeTab == 3) InvalidateRect(mainWindow, &layout.pageHeader, FALSE);
+}
+
+static void RefreshLogs(bool force) {
+    bool isService = false;
+    fs::path path = ActiveLogPath(isService);
+    auto stamp = logview::GetStamp(path);
+    logFileExists = stamp.exists;
+    std::wstring key = path.wstring();
+    ULONGLONG& offset = logViewOffsets[key];
+    // Reset view offset automatically if file rotated or shrank
+    if (!stamp.exists || stamp.size < offset) offset = 0;
+    if (!force && path == lastLogPath && stamp == lastLogStamp) return;
+    lastLogPath = path;
+    lastLogStamp = stamp;
+    Settings s;
+    s.sources = sources;
+    allLogEntries = stamp.exists ? logview::LoadEntries(path, isService, s, 800, offset) : std::vector<logview::Entry>{};
+    ApplyLogFilter();
+}
+
+static void ClearLogView() {
+    bool isService = false;
+    fs::path path = ActiveLogPath(isService);
+    auto stamp = logview::GetStamp(path);
+    logViewOffsets[path.wstring()] = stamp.exists ? stamp.size : 0;
+    RefreshLogs(true);
+}
+
+static void RestoreLogHistory() {
+    bool isService = false;
+    fs::path path = ActiveLogPath(isService);
+    logViewOffsets[path.wstring()] = 0;
+    RefreshLogs(true);
+}
+
+static void ClearLogDisk(HWND hwnd) {
+    bool isService = false;
+    fs::path path = ActiveLogPath(isService);
+    std::wstring name = isService ? L"service.log（系统服务日志）" : L"core.log（内核连接日志）";
+    std::wstring prompt = L"确定永久清空磁盘上的 " + name + L"？\n\n这会清除文件中的全部历史日志，正在运行的代理服务不会受影响。";
+    if (MessageBoxW(hwnd, prompt.c_str(), L"清空日志文件", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+    std::wstring err;
+    if (!logview::TruncateShared(path, err)) {
+        MessageBoxW(hwnd, (L"无法清空日志文件：" + err).c_str(), L"清空失败", MB_OK | MB_ICONERROR);
+        return;
+    }
+    logViewOffsets[path.wstring()] = 0;
+    RefreshLogs(true);
+}
+
+static void ShowLogClearMenu(HWND hwnd, POINT screenPt) {
+    bool isService = false;
+    fs::path path = ActiveLogPath(isService);
+    ULONGLONG offset = 0;
+    if (auto it = logViewOffsets.find(path.wstring()); it != logViewOffsets.end()) offset = it->second;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, ID_LOG_CLEAR_VIEW, L"清空当前视图（不删磁盘文件）");
+    AppendMenuW(menu, MF_STRING | (offset == 0 ? MF_GRAYED : 0), ID_LOG_SHOW_ALL, L"恢复显示全部历史");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (previewMode ? MF_GRAYED : 0), ID_LOG_CLEAR_DISK, L"清空磁盘日志文件…");
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+}
+
+static void CopyTextToClipboard(HWND owner, const std::wstring& text) {
+    if (!OpenClipboard(owner)) return;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem) {
+        void* dst = GlobalLock(mem);
+        if (dst) { std::memcpy(dst, text.c_str(), bytes); GlobalUnlock(mem); }
+        SetClipboardData(CF_UNICODETEXT, mem);
+    }
+    CloseClipboard();
+}
+
+struct LogDetailDialog {
+    logview::Entry entry;
+    HWND rawEdit{}, copyBtn{};
+    RECT cardInfo{}, cardRaw{}, rawBox{};
+};
+
+static void PaintLogDetail(HWND hwnd, LogDetailDialog& d) {
+    PAINTSTRUCT ps{};
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT client{}; GetClientRect(hwnd, &client);
+    int w = client.right - client.left, h = client.bottom - client.top;
+    if (w <= 0 || h <= 0) { EndPaint(hwnd, &ps); return; }
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    FillRect(mem, &client, brushCanvas);
+    SetBkMode(mem, TRANSPARENT);
+
+    {
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        int x1 = d.cardInfo.left + S(18);
+        int valX = d.cardInfo.left + S(112);
+        int valW = (d.cardInfo.right - S(18)) - valX;
+
+        ui::DrawCard(g, d.cardInfo, currentDpi);
+        ui::DrawSectionTitle(mem, g, fonts.section, x1, d.cardInfo.top + S(14), L"连接解析详情", currentDpi);
+
+        struct Row { const wchar_t* k; const std::wstring* v; bool colored; };
+        const Row rows[5] = {
+            {L"记录时间", &d.entry.fullTime, false},
+            {L"协议 / 级别", &d.entry.proto, false},
+            {L"目标地址", &d.entry.target, false},
+            {L"命中规则", &d.entry.rule, false},
+            {L"出口 / 结果", &d.entry.outbound, true},
+        };
+        Gdiplus::Pen sep(ui::ToGdip(RGB(241, 245, 249)), 1.0f);
+        for (int i = 0; i < 5; ++i) {
+            int ry = d.cardInfo.top + S(46) + i * S(32);
+            if (i > 0) g.DrawLine(&sep, (float)x1, (float)(ry - S(6)), (float)(d.cardInfo.right - S(18)), (float)(ry - S(6)));
+            ui::DrawTextAt(mem, fonts.label, ui::kTextMuted, x1, ry, rows[i].k, currentDpi);
+            const std::wstring& val = rows[i].v->empty() ? d.entry.time : *rows[i].v;
+            COLORREF col = ui::kTextPrimary;
+            if (rows[i].colored) {
+                switch (d.entry.kind) {
+                case logview::Kind::Proxy:  col = ui::kAccentDark; break;
+                case logview::Kind::Direct: col = RGB(4, 120, 87); break;
+                case logview::Kind::Block:  col = RGB(220, 38, 38); break;
+                case logview::Kind::Warn:   col = RGB(180, 83, 9); break;
+                case logview::Kind::Error:  col = RGB(185, 28, 28); break;
+                default: col = ui::kTextLabel; break;
+                }
+            }
+            ui::DrawTextAt(mem, fonts.body, col, valX, ry, val, currentDpi, valW);
+        }
+
+        ui::DrawCard(g, d.cardRaw, currentDpi);
+        ui::DrawSectionTitle(mem, g, fonts.section, x1, d.cardRaw.top + S(14), L"原始日志", currentDpi);
+        ui::DrawInputFrame(g, d.rawBox, d.rawEdit, currentDpi);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK LogDetailProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* d = reinterpret_cast<LogDetailDialog*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        d = static_cast<LogDetailDialog*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)d);
+    }
+    if (!d) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+    case WM_CREATE: {
+        HINSTANCE instance = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+        ui::ApplyFluentChrome(hwnd, ui::kCanvas);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)appIconBig);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)appIconSmall);
+
+        int M = S(18), P = S(18), W = S(640);
+        d->cardInfo = {M, S(16), W - M, S(226)};
+        d->cardRaw  = {M, d->cardInfo.bottom + S(14), W - M, S(388)};
+        d->rawBox   = {M + P, d->cardRaw.top + S(44), W - M - P, d->cardRaw.bottom - P};
+
+        d->rawEdit = CreateWindowExW(0, L"EDIT", d->entry.raw.c_str(),
+            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_TABSTOP,
+            d->rawBox.left + S(9), d->rawBox.top + S(7),
+            (d->rawBox.right - d->rawBox.left) - S(18), (d->rawBox.bottom - d->rawBox.top) - S(14),
+            hwnd, nullptr, instance, nullptr);
+        SendMessageW(d->rawEdit, WM_SETFONT, (WPARAM)fonts.body, TRUE);
+        SetWindowTheme(d->rawEdit, L"Explorer", nullptr);
+
+        int footY = d->cardRaw.bottom + S(14);
+        d->copyBtn = ui::CreateFluentButton(hwnd, instance, L"复制原始日志", ID_LOG_DETAIL_COPY, ui::BtnKind::Tinted, ui::kCanvas, fonts.button, currentDpi);
+        HWND bClose = ui::CreateFluentButton(hwnd, instance, L"关闭", ID_LOG_DETAIL_CLOSE, ui::BtnKind::Primary, ui::kCanvas, fonts.button, currentDpi);
+        MoveWindow(d->copyBtn, M, footY, S(124), S(34), TRUE);
+        MoveWindow(bClose, W - M - S(96), footY, S(96), S(34), TRUE);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: PaintLogDetail(hwnd, *d); return 0;
+    case WM_DRAWITEM:
+        if (lp && ((const DRAWITEMSTRUCT*)lp)->CtlType == ODT_BUTTON) {
+            ui::DrawOwnerButton((const DRAWITEMSTRUCT*)lp);
+            return TRUE;
+        }
+        break;
+    case WM_CTLCOLORSTATIC:
+        SetTextColor((HDC)wp, ui::kTextPrimary);
+        SetBkColor((HDC)wp, ui::kCard);
+        return (LRESULT)brushCard;
+    case WM_COMMAND:
+        if (LOWORD(wp) == ID_LOG_DETAIL_COPY) {
+            CopyTextToClipboard(hwnd, d->entry.raw);
+            SetWindowTextW(d->copyBtn, L"已复制到剪贴板");
+            InvalidateRect(d->copyBtn, nullptr, FALSE);
+            return 0;
+        }
+        if (LOWORD(wp) == ID_LOG_DETAIL_CLOSE || LOWORD(wp) == IDCANCEL) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShowLogDetail(const logview::Entry& entry) {
+    LogDetailDialog dlg{entry};
+    auto instance = (HINSTANCE)GetWindowLongPtrW(mainWindow, GWLP_HINSTANCE);
+    WNDCLASSW cls{}; cls.lpfnWndProc = LogDetailProc; cls.hInstance = instance;
+    cls.lpszClassName = L"FolderProxyLogDetail"; cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    cls.hbrBackground = brushCanvas; RegisterClassW(&cls);
+    RECT bounds{0, 0, S(640), S(452)}, owner{}; GetWindowRect(mainWindow, &owner);
+    DWORD style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    AdjustWindowRectExForDpi(&bounds, style, FALSE, WS_EX_DLGMODALFRAME, currentDpi);
+    int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = max<int>(wa.left, min<int>(wa.right - width,  owner.left + (owner.right - owner.left - width) / 2));
+    int y = max<int>(wa.top,  min<int>(wa.bottom - height, owner.top + (owner.bottom - owner.top - height) / 2));
+    HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME, cls.lpszClassName, L"日志详情", style,
+        x, y, width, height, mainWindow, nullptr, instance, &dlg);
+    if (!window) return;
+    EnableWindow(mainWindow, FALSE); ShowWindow(window, SW_SHOW);
+    MSG message{};
+    while (IsWindow(window) && GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+    }
+    EnableWindow(mainWindow, TRUE); SetForegroundWindow(mainWindow);
+}
+
 static int HitTestSidebar(POINT pt) {
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (PtInRect(&layout.navRect[i], pt)) return i;
     }
-    if (PtInRect(&layout.sideStatusCard, pt)) return 3;
+    if (PtInRect(&layout.sideStatusCard, pt)) return 4;
     return -1;
+}
+
+static void ShowSettings(HWND hwnd) {
+    // WM_CLOSE hides the window without minimizing it. Preserve maximized state on reopen.
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    else if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
+    HWND popup = GetLastActivePopup(hwnd);
+    SetForegroundWindow(popup && IsWindowVisible(popup) ? popup : hwnd);
+}
+
+static bool ActivateSettings(HWND existing) {
+    if (!existing) return false;
+    DWORD_PTR shown{};
+    if (!SendMessageTimeoutW(existing, WM_SHOW_SETTINGS, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                             1500, &shown) || !shown) return false;
+    // The process launched by Explorer may have foreground rights the tray process lacks.
+    HWND popup = GetLastActivePopup(existing);
+    SetForegroundWindow(popup && IsWindowVisible(popup) ? popup : existing);
+    return true;
 }
 
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1092,7 +1709,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return (LRESULT)brushCanvas;
     case WM_GETMINMAXINFO: {
         auto* mmi = (MINMAXINFO*)lp;
-        RECT rc{0, 0, S(780), S(560)};
+        RECT rc{0, 0, S(780), S(620)};
         AdjustWindowRectExForDpi(&rc, (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE), FALSE,
                                  (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE), (UINT)currentDpi);
         mmi->ptMinTrackSize.x = rc.right - rc.left;
@@ -1111,11 +1728,22 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         break;
+    case WM_CONTEXTMENU:
+        if (activeTab == 3 && ((HWND)wp == btnLogClear || (HWND)wp == logList)) {
+            POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
+            if (pt.x == -1 && pt.y == -1) {
+                RECT rc{}; GetWindowRect((HWND)wp, &rc);
+                pt = {rc.left, rc.bottom};
+            }
+            ShowLogClearMenu(hwnd, pt);
+            return 0;
+        }
+        break;
     case WM_LBUTTONDOWN: {
         POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
         int hit = HitTestSidebar(pt);
-        if (hit >= 0 && hit <= 2) { SelectTab(hit); return 0; }
-        if (hit == 3) { SelectTab(2); return 0; }
+        if (hit >= 0 && hit <= 3) { SelectTab(hit); return 0; }
+        if (hit == 4) { SelectTab(2); return 0; }
         break;
     }
     case WM_MOUSELEAVE:
@@ -1186,6 +1814,50 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (notification->hwndFrom == logList) {
+            if (notification->code == NM_CUSTOMDRAW) {
+                auto* cd = (NMLVCUSTOMDRAW*)lp;
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                    int row = (int)cd->nmcd.dwItemSpec;
+                    COLORREF baseBg = (row % 2 == 1) ? ui::kRowAlt : ui::kCard;
+                    cd->clrTextBk = baseBg;
+                    if (row >= 0 && row < (int)filteredLogIdx.size()) {
+                        const auto& e = allLogEntries[filteredLogIdx[row]];
+                        if (cd->iSubItem == 0) {
+                            cd->clrText = ui::kTextMuted;
+                        } else if (cd->iSubItem == 1) {
+                            if (e.proto == L"TCP")      cd->clrText = ui::kAccent;
+                            else if (e.proto == L"UDP") cd->clrText = RGB(124, 58, 237);
+                            else if (e.kind == logview::Kind::Error) cd->clrText = RGB(220, 38, 38);
+                            else if (e.kind == logview::Kind::Warn)  cd->clrText = RGB(180, 83, 9);
+                            else cd->clrText = ui::kTextMuted;
+                        } else if (cd->iSubItem == 2) {
+                            cd->clrText = (e.target == L"—") ? ui::kTextMuted : ui::kTextPrimary;
+                        } else if (cd->iSubItem == 3) {
+                            cd->clrText = ui::kTextLabel;
+                        } else {
+                            switch (e.kind) {
+                            case logview::Kind::Proxy:  cd->clrText = ui::kAccentDark;  cd->clrTextBk = ui::kAccentSoft; break;
+                            case logview::Kind::Direct: cd->clrText = RGB(4, 120, 87);  cd->clrTextBk = RGB(236, 253, 245); break;
+                            case logview::Kind::Block:  cd->clrText = RGB(220, 38, 38); cd->clrTextBk = RGB(254, 242, 242); break;
+                            case logview::Kind::Warn:   cd->clrText = RGB(180, 83, 9);  cd->clrTextBk = RGB(255, 251, 235); break;
+                            case logview::Kind::Error:  cd->clrText = RGB(185, 28, 28); cd->clrTextBk = RGB(254, 242, 242); break;
+                            default:                    cd->clrText = ui::kTextMuted;   break;
+                            }
+                        }
+                    }
+                    return CDRF_NEWFONT;
+                }
+            } else if (notification->code == NM_DBLCLK) {
+                int row = ListView_GetNextItem(logList, -1, LVNI_SELECTED);
+                if (row >= 0 && row < (int)filteredLogIdx.size()) {
+                    ShowLogDetail(allLogEntries[filteredLogIdx[row]]);
+                }
+            }
+            return 0;
+        }
         break;
     }
     case WM_MOUSEMOVE:
@@ -1239,11 +1911,12 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         UpdateLayout(rc.right - rc.left, rc.bottom - rc.top);
         return 0;
     }
-    case WM_TIMER: if (!busy) { State(); UpdateTray(); } return 0;
+    case WM_TIMER: if (!busy) { State(); UpdateTray(); if (activeTab == 3 && !logPaused) RefreshLogs(false); } return 0;
     case WM_CLOSE: ShowWindow(hwnd, SW_HIDE); return 0;
+    case WM_SHOW_SETTINGS: ShowSettings(hwnd); return IsWindowVisible(hwnd);
     case WM_TRAY:
         if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) TrayMenu();
-        else if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) { ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); }
+        else if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) ShowSettings(hwnd);
         return 0;
     case WM_DESTROY: KillTimer(hwnd, 1); RemoveTray(); PostQuitMessage(0); return 0;
     case WM_TASK_DONE: {
@@ -1255,9 +1928,69 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MessageBoxW(hwnd, result->c_str(), L"FolderProxy", MB_OK | MB_ICONINFORMATION); return 0;
     }
     case WM_COMMAND:
+        if ((HWND)lp == logSearchEdit) {
+            if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) {
+                RECT r = layout.logSearchFrame; InflateRect(&r, S(4), S(4));
+                InvalidateRect(hwnd, &r, FALSE);
+                return 0;
+            }
+            if (HIWORD(wp) == EN_CHANGE) { ApplyLogFilter(); return 0; }
+        }
+        if (LOWORD(wp) == ID_LOG_FILTER && HIWORD(wp) == CBN_SELCHANGE) {
+            RefreshLogs(true);
+            return 0;
+        }
+        if (LOWORD(wp) == ID_LOG_PAUSE) {
+            logPaused = !logPaused;
+            SetWindowTextW(btnLogPause, logPaused ? L"继续" : L"暂停");
+            if (auto it = ui::ButtonRegistry().find(btnLogPause); it != ui::ButtonRegistry().end()) {
+                it->second.kind = logPaused ? ui::BtnKind::Tinted : ui::BtnKind::Secondary;
+            }
+            InvalidateRect(btnLogPause, nullptr, FALSE);
+            InvalidateRect(hwnd, &layout.pageHeader, FALSE);
+            if (!logPaused) RefreshLogs(true);
+            return 0;
+        }
+        if (LOWORD(wp) == ID_LOG_REFRESH) { RefreshLogs(true); return 0; }
+        if (LOWORD(wp) == ID_LOG_CLEAR) {
+            bool isService = false;
+            fs::path path = ActiveLogPath(isService);
+            ULONGLONG offset = 0;
+            if (auto it = logViewOffsets.find(path.wstring()); it != logViewOffsets.end()) offset = it->second;
+            if (offset > 0 && allLogEntries.empty()) {
+                RECT rc{}; GetWindowRect(btnLogClear, &rc);
+                ShowLogClearMenu(hwnd, {rc.left, rc.bottom + S(2)});
+            } else {
+                ClearLogView();
+            }
+            return 0;
+        }
+        if (LOWORD(wp) == ID_LOG_CLEAR_VIEW) { ClearLogView(); return 0; }
+        if (LOWORD(wp) == ID_LOG_SHOW_ALL)   { RestoreLogHistory(); return 0; }
+        if (LOWORD(wp) == ID_LOG_CLEAR_DISK) { if (!previewMode) ClearLogDisk(hwnd); return 0; }
+        if (LOWORD(wp) == ID_LOG_OPEN) {
+            bool isSvc = false;
+            fs::path lpth = ActiveLogPath(isSvc);
+            if (fs::exists(lpth)) ShellExecuteW(hwnd, L"open", lpth.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            else MessageBoxW(hwnd, L"当前日志文件尚未生成。\n请先启动代理服务，或在“服务与保护”页开启“记录连接明细”并保存应用。", L"连接日志", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
         if (busy) return 0;
         try {
             switch (LOWORD(wp)) {
+            case ID_FAKE_IP: EditNetworkList(false); break;
+            case ID_LAN_LINK: EditNetworkList(true); break;
+            case ID_IPV6_TOGGLE:
+                if (HIWORD(wp) == BN_CLICKED && SendMessageW(ipv6Check, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                    try {
+                        if (!PhysicalIpv6Available()) throw std::runtime_error("当前网络没有可用的物理 IPv6 默认路由");
+                    } catch (const std::exception& e) {
+                        SendMessageW(ipv6Check, BM_SETCHECK, BST_UNCHECKED, 0);
+                        auto message = std::wstring(L"IPv6 未启用：") + Wide(e.what()) + L"。设置保持关闭。";
+                        MessageBoxW(hwnd, message.c_str(), L"IPv6 不可用", MB_OK | MB_ICONWARNING);
+                    }
+                }
+                break;
             case ID_SOURCES: {
                 auto settings = Gather();
                 if (ManageSources(hwnd, settings, fonts.body, currentDpi)) {
@@ -1309,7 +2042,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             case ID_RECOVER: Task([] { RestartService(); return L"已请求重启服务，持久保护全程保留。"; }); break;
             case ID_LOGS: ShellExecuteW(hwnd, L"open", profile.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
-            case ID_TRAY_OPEN: ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); break;
+            case ID_TRAY_OPEN: ShowSettings(hwnd); break;
             case ID_TRAY_RESTART: Task([] { RestartService(); return L"已请求重启服务，持久保护全程保留。"; }); break;
             case ID_TRAY_RESTORE:
                 if (MessageBoxW(hwnd, L"这会停止后台代理、删除本程序的系统过滤规则并恢复普通直连。确定继续？",
@@ -1326,10 +2059,31 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int Gui(HINSTANCE instance, const fs::path& preview) {
     previewMode = !preview.empty();
     if (!previewMode && !IsAdmin()) {
+        if (ActivateSettings(FindWindowW(SettingsClass, nullptr))) return 0;
         auto file = ExeDir() / L"FolderProxy.exe";
         auto result = (INT_PTR)ShellExecuteW(nullptr, L"runas", file.c_str(), nullptr, ExeDir().c_str(), SW_SHOWNORMAL);
         if (result <= 32) throw std::runtime_error("Administrator launch was cancelled; no network changes were made");
         return 0;
+    }
+    if (!previewMode) {
+        SetLastError(ERROR_SUCCESS);
+        guiInstance = CreateMutexW(nullptr, TRUE, L"Local\\FolderProxy.SettingsWindow.Singleton");
+        DWORD mutexError = GetLastError();
+        if (!guiInstance) Check(mutexError, "Create single-instance mutex");
+        if (mutexError == ERROR_ALREADY_EXISTS) {
+            // The first process can own the mutex before its window exists.
+            HWND existing{};
+            for (int i = 0; i < 60 && !(existing = FindWindowW(SettingsClass, nullptr)); ++i)
+                Sleep(50);
+            if (!existing) throw std::runtime_error("FolderProxy settings are still starting. Please try again.");
+            if (!ActivateSettings(existing)) {
+                // Compatibility with an older, already running elevated UI.
+                ShowWindowAsync(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
+                SetForegroundWindow(existing);
+            }
+            CloseHandle(guiInstance); guiInstance = nullptr;
+            return 0;
+        }
     }
     if (previewMode) profile = preview;
     else if (Installed() || fs::exists(DataDir() / L"settings.dat")) profile = DataDir();
@@ -1368,7 +2122,7 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     WNDCLASSEXW cls{sizeof(cls)};
     cls.lpfnWndProc = WindowProc;
     cls.hInstance = instance;
-    cls.lpszClassName = L"FolderProxySettings";
+    cls.lpszClassName = previewMode ? L"FolderProxySettingsPreview" : SettingsClass;
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     cls.hbrBackground = brushCanvas;
     cls.hIcon = appIconBig;
@@ -1376,7 +2130,7 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     RegisterClassExW(&cls);
 
     DWORD winStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-    RECT rect{0, 0, S(940), S(640)};
+    RECT rect{0, 0, S(960), S(670)};
     AdjustWindowRectExForDpi(&rect, winStyle, FALSE, 0, (UINT)currentDpi);
     int winW = rect.right - rect.left;
     int winH = rect.bottom - rect.top;
@@ -1393,6 +2147,9 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     mainWindow = CreateWindowExW(0, cls.lpszClassName, L"FolderProxy · 目录代理", winStyle,
         posX, posY, winW, winH, nullptr, nullptr, instance, nullptr);
 
+    if (!mainWindow) throw std::runtime_error("Cannot create FolderProxy settings window");
+    // Let a normal Explorer launch request display only, without another UAC prompt.
+    if (!previewMode) ChangeWindowMessageFilterEx(mainWindow, WM_SHOW_SETTINGS, MSGFLT_ALLOW, nullptr);
     currentDpi = (int)GetDpiForWindow(mainWindow);
     fonts.Create(currentDpi);
     ui::ApplyFluentChrome(mainWindow, ui::kCanvas);
@@ -1423,6 +2180,19 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     btnPolicyUp     = ui::CreateFluentButton(mainWindow, instance, L"上移", ID_POLICY_UP, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
     btnPolicyDown   = ui::CreateFluentButton(mainWindow, instance, L"下移", ID_POLICY_DOWN, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
     btnPolicyDelete = ui::CreateFluentButton(mainWindow, instance, L"删除", ID_POLICY_DELETE, ui::BtnKind::Danger, ui::kCard, fonts.button, currentDpi);
+    defaultActionCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                                         0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
+    for (const wchar_t* label : {L"未命中：直连", L"未命中：拦截", L"未命中：代理"})
+        SendMessageW(defaultActionCombo, CB_ADDSTRING, 0, (LPARAM)label);
+    SetWindowTheme(defaultActionCombo, L"Explorer", nullptr);
+    connectionLogCheck = ui::CreateFluentToggle(mainWindow, instance, L"记录连接明细（域名、规则、出口）",
+        0, ui::kCard, fonts.subtitle, currentDpi);
+    ipv6Check = ui::CreateFluentToggle(mainWindow, instance, L"启用 IPv6（需物理网络支持）",
+        ID_IPV6_TOGGLE, ui::kCard, fonts.subtitle, currentDpi);
+    btnLan = ui::CreateFluentButton(mainWindow, instance, L"专网直连", ID_LAN_LINK,
+        ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    btnFakeIp = ui::CreateFluentButton(mainWindow, instance, L"fake-IP 排除列表", ID_FAKE_IP,
+        ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
 
     // Tab 1: Sources & Default Node
     sourceList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP |
@@ -1450,8 +2220,37 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     btnLogs    = ui::CreateFluentButton(mainWindow, instance, L"打开数据目录", ID_LOGS, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
     btnRemove  = ui::CreateFluentButton(mainWindow, instance, L"解除保护并卸载服务", ID_REMOVE, ui::BtnKind::Danger, ui::kCard, fonts.button, currentDpi);
 
+    // Tab 3: Connection Logs
+    logSearchEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP,
+        0, 0, 10, 10, mainWindow, (HMENU)(INT_PTR)ID_LOG_SEARCH, instance, nullptr);
+    SetWindowTheme(logSearchEdit, L"Explorer", nullptr);
+    SendMessageW(logSearchEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"搜索域名、IP、命中规则或节点…");
+    logFilterCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+        0, 0, 10, 10, mainWindow, (HMENU)(INT_PTR)ID_LOG_FILTER, instance, nullptr);
+    for (const wchar_t* fLabel : {L"全部连接与事件", L"仅连接明细", L"仅代理", L"仅直连", L"仅拦截", L"仅警告 / 错误", L"系统服务日志"})
+        SendMessageW(logFilterCombo, CB_ADDSTRING, 0, (LPARAM)fLabel);
+    SendMessageW(logFilterCombo, CB_SETCURSEL, 0, 0);
+    SetWindowTheme(logFilterCombo, L"Explorer", nullptr);
+    btnLogPause   = ui::CreateFluentButton(mainWindow, instance, L"暂停", ID_LOG_PAUSE, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    btnLogRefresh = ui::CreateFluentButton(mainWindow, instance, L"刷新", ID_LOG_REFRESH, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    btnLogClear   = ui::CreateFluentButton(mainWindow, instance, L"清空", ID_LOG_CLEAR, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    btnLogOpen    = ui::CreateFluentButton(mainWindow, instance, L"打开文件", ID_LOG_OPEN, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    logList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP |
+        LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
+    SetWindowTheme(logList, L"Explorer", nullptr);
+    ListView_SetExtendedListViewStyle(logList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    {
+        const wchar_t* titles[5] = {L"时间", L"协议", L"目标地址", L"命中规则", L"出口 / 结果"};
+        for (int i = 0; i < 5; ++i) {
+            LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+            col.fmt = (i == 0 || i == 1) ? LVCFMT_CENTER : LVCFMT_LEFT;
+            col.cx = S(100); col.pszText = const_cast<wchar_t*>(titles[i]);
+            ListView_InsertColumn(logList, i, &col);
+        }
+    }
+
     actions = {btnRefresh, btnSources, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
-               btnSave, btnInstall, btnRecover, btnLogs, btnRemove, policyList, sourceList, nodeCombo};
+               btnSave, btnInstall, btnRecover, btnLogs, btnRemove, btnFakeIp, btnLan, policyList, sourceList, nodeCombo, defaultActionCombo, connectionLogCheck, ipv6Check};
 
     ApplyFontsToControls();
     UpdateTabVisibility();
@@ -1462,7 +2261,8 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     Fill(); State();
     if (previewMode) {
         for (HWND h : actions) EnableWindow(h, FALSE);
-        for (HWND h : {btnSources, sourceList, nodeCombo, policyList, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown}) EnableWindow(h, TRUE);
+        for (HWND h : {btnSources, sourceList, nodeCombo, policyList, defaultActionCombo, connectionLogCheck, ipv6Check, btnFakeIp, btnLan, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
+                       logSearchEdit, logFilterCombo, btnLogPause, btnLogRefresh, btnLogClear, btnLogOpen, logList}) EnableWindow(h, TRUE);
         SetWindowTextW(mainWindow, L"FolderProxy · 界面预览（不会修改系统）");
         SetStatusDisplay(L"界面预览 · 服务与网络规则均未安装");
     } else {
@@ -1474,6 +2274,7 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
         if (!IsDialogMessageW(mainWindow, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
     }
     ui::ButtonRegistry().clear();
+    ui::ToggleRegistry().clear();
     nodeChoices.clear();
     fonts.Destroy();
     if (appIconBig) { DestroyIcon(appIconBig); appIconBig = nullptr; }
@@ -1483,6 +2284,7 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     if (brushDisabledEdit) { DeleteObject(brushDisabledEdit); brushDisabledEdit = nullptr; }
     Gdiplus::GdiplusShutdown(gdipToken);
     CoUninitialize();
+    if (guiInstance) { CloseHandle(guiInstance); guiInstance = nullptr; }
     return 0;
 }
 
@@ -1501,11 +2303,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             }
         }
         else if (count == 3 && wcscmp(argv[1],L"--preview")==0) {
-            int result=Gui(instance,fs::path(argv[2]));LocalFree(argv);return result;
+            int result=Gui(instance,fs::path(argv[2])); LocalFree(argv); return result;
+        }
+        else if (count == 5 && wcscmp(argv[1],L"--check-lan")==0) {
+            auto link = ParseLanLink(Utf8(argv[2]) + " " + Utf8(argv[3]));
+            auto id = LanInterface(link);
+            WriteFile(fs::path(argv[4]), "On-link route: " + link.local + " -> " + link.remote + ", interface LUID=" + std::to_string(id) + "\n");
         }
         else if (count == 3 && wcscmp(argv[1],L"--diagnose")==0) WriteFile(fs::path(argv[2]),GuardReport());
         else if (count == 3 && wcscmp(argv[1],L"--self-test")==0) {
-            SelfTest(); WriteFile(fs::path(argv[2]),"PASS: folder boundaries/case/subfolders; policy priority/actions; dedicated nodes/reordering; legacy migration; source merging/isolation; IPv4/IPv6/CIDR/IP+port/URL conditions; IP priority and UDP reject fallback; invalid nodes/paths/domains/IPs/ports.\n");
+            SelfTest(); WriteFile(fs::path(argv[2]),"PASS: opt-in LAN peer validation, exact local/remote/interface scope and persistence; fake-IP exclusions default migration, validation, normalization, deduplication, explicit empty list, config generation, encrypted persistence and WeChat loopback host; folder boundaries/case/subfolders; policy priority/actions; unmatched direct/block/proxy defaults and legacy migration; IPv6 default-off, user setting and encrypted persistence; optional connection logging level; dedicated nodes/reordering; source merging/isolation; IPv4/IPv6/CIDR/IP+port/URL conditions; IP priority and UDP reject fallback; invalid nodes/paths/domains/IPs/ports.\n");
         }
         else if (count == 3 && wcscmp(argv[1],L"--compile-profile")==0) CompileProfile(fs::path(argv[2]),false);
         else if (count == 5 && wcscmp(argv[1],L"--config-from-files")==0) {
@@ -1514,7 +2321,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             WriteFile(fs::path(argv[4]),MakeConfig(s,ReadFile(fs::path(argv[3]))));
         }
         else if (count > 1) throw std::runtime_error("Unknown command line option");
-        else { int result = Gui(instance); LocalFree(argv); return result; }
+        else if (count == 1) { int result = Gui(instance); LocalFree(argv); return result; }
         LocalFree(argv); return 0;
     } catch (const std::exception& e) {
         if(count==1 || (count>1 && (wcscmp(argv[1],L"--recover")==0))) MessageBoxW(nullptr,Wide(e.what()).c_str(),L"FolderProxy",MB_OK|MB_ICONERROR);
@@ -1522,6 +2329,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             auto log=ExeDir().parent_path()/L".codex"/L"logs"/L"cli-error.log";
             try{WriteFile(log,e.what());}catch(...){}
         }
+        if (guiInstance) { CloseHandle(guiInstance); guiInstance = nullptr; }
         LocalFree(argv); return 1;
     }
 }

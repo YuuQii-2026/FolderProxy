@@ -5,6 +5,7 @@
 
 # Build workspace & compiled outputs
 build/
+dist/LanBuild/
 *.obj
 *.pdb
 *.ilk

@@ -2,14 +2,148 @@
 #include <algorithm>
 #include <set>
 #include <regex>
+#include <sstream>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <memory>
+
+static std::string DnsEndpoint(const SOCKADDR* address) {
+    char text[INET6_ADDRSTRLEN]{};
+    if (address->sa_family == AF_INET) {
+        const auto* a = reinterpret_cast<const SOCKADDR_IN*>(address);
+        auto value = ntohl(a->sin_addr.s_addr);
+        if (!value || (value >> 24) == 127 || (value >> 24) >= 224
+            || (value & 0xffff0000) == 0xa9fe0000 || (value & 0xfffe0000) == 0xc6120000) return {};
+        if (!InetNtopA(AF_INET, const_cast<IN_ADDR*>(&a->sin_addr), text, sizeof(text))) return {};
+        return std::string("udp://") + text + ":53";
+    }
+    if (address->sa_family == AF_INET6) {
+        const auto* a = reinterpret_cast<const SOCKADDR_IN6*>(address);
+        if (IN6_IS_ADDR_UNSPECIFIED(&a->sin6_addr) || IN6_IS_ADDR_LOOPBACK(&a->sin6_addr)
+            || IN6_IS_ADDR_MULTICAST(&a->sin6_addr) || IN6_IS_ADDR_SITELOCAL(&a->sin6_addr)) return {};
+        if (!InetNtopA(AF_INET6, const_cast<IN6_ADDR*>(&a->sin6_addr), text, sizeof(text))) return {};
+        std::string zone = a->sin6_scope_id ? "%25" + std::to_string(a->sin6_scope_id) : "";
+        return std::string("udp://[") + text + zone + "]:53";
+    }
+    return {};
+}
+struct DnsAdapter {
+    UINT64 metric;
+    std::vector<std::string> servers;
+    std::string interfaceName;
+};
+static std::vector<std::string> BestAdapterDns(std::vector<DnsAdapter> adapters, std::string* interfaceName = nullptr) {
+    std::stable_sort(adapters.begin(), adapters.end(), [](const auto& a, const auto& b) { return a.metric < b.metric; });
+    for (const auto& adapter : adapters) if (!adapter.servers.empty()) {
+        if (interfaceName) *interfaceName = adapter.interfaceName;
+        return adapter.servers;
+    }
+    throw std::runtime_error("没有找到联网网卡的 DNS；请先连接网络后重试，不会自动使用公共 DNS");
+}
+static std::vector<std::string> DirectDnsServers(std::string* interfaceName = nullptr) {
+    ULONG size = 16384, result = ERROR_BUFFER_OVERFLOW;
+    std::vector<unsigned char> buffer;
+    for (int attempt = 0; attempt < 3 && result == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buffer.resize(size);
+        result = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+            nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
+    }
+    Check(result, "Read network adapter DNS");
+    MIB_IPFORWARD_TABLE2* table{};
+    Check(GetIpForwardTable2(AF_UNSPEC, &table), "Read default network routes");
+    std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> routes(table, FreeMibTable);
+    std::vector<DnsAdapter> candidates;
+    for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL
+            || !a->FriendlyName || !a->FriendlyName[0] || _wcsicmp(a->FriendlyName, TunName) == 0) continue;
+        UINT64 best = UINT64_MAX;
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& route = table->Table[i];
+            if (route.DestinationPrefix.PrefixLength != 0 || route.InterfaceLuid.Value != a->Luid.Value) continue;
+            auto metric = route.DestinationPrefix.Prefix.si_family == AF_INET ? a->Ipv4Metric : a->Ipv6Metric;
+            best = std::min(best, UINT64(route.Metric) + metric);
+        }
+        if (best == UINT64_MAX) continue;
+        DnsAdapter candidate{best, {}, Utf8(a->FriendlyName)};
+        for (auto* dns = a->FirstDnsServerAddress; dns; dns = dns->Next) {
+            if (!dns->Address.lpSockaddr) continue;
+            auto endpoint = DnsEndpoint(dns->Address.lpSockaddr);
+            if (!endpoint.empty() && std::find(candidate.servers.begin(), candidate.servers.end(), endpoint) == candidate.servers.end())
+                candidate.servers.push_back(std::move(endpoint));
+        }
+        candidates.push_back(std::move(candidate));
+    }
+    return BestAdapterDns(std::move(candidates), interfaceName);
+}
+std::string PhysicalEgressInterface() {
+    std::string name;
+    DirectDnsServers(&name);
+    return name;
+}
+static bool HasPhysicalIpv6DefaultRoute(const std::set<UINT64>& physicalAdapters,
+                                        const std::vector<UINT64>& defaultRoutes) {
+    for (UINT64 adapter : physicalAdapters)
+        if (std::find(defaultRoutes.begin(), defaultRoutes.end(), adapter) != defaultRoutes.end()) return true;
+    return false;
+}
+bool PhysicalIpv6Available() {
+    ULONG size = 16384, result = ERROR_BUFFER_OVERFLOW;
+    std::vector<unsigned char> buffer;
+    for (int attempt = 0; attempt < 3 && result == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buffer.resize(size);
+        result = GetAdaptersAddresses(AF_INET6, GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+            nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
+    }
+    Check(result, "Read IPv6 network adapters");
+    std::set<UINT64> physicalAdapters;
+    for (auto* adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); adapter; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK
+            || adapter->IfType == IF_TYPE_TUNNEL || (adapter->FriendlyName && _wcsicmp(adapter->FriendlyName, TunName) == 0)) continue;
+        physicalAdapters.insert(adapter->Luid.Value);
+    }
+    MIB_IPFORWARD_TABLE2* table{};
+    Check(GetIpForwardTable2(AF_INET6, &table), "Read IPv6 default routes");
+    std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> routes(table, FreeMibTable);
+    std::vector<UINT64> defaults;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const auto& route = table->Table[i];
+        if (route.DestinationPrefix.Prefix.si_family == AF_INET6 && route.DestinationPrefix.PrefixLength == 0)
+            defaults.push_back(route.InterfaceLuid.Value);
+    }
+    return HasPhysicalIpv6DefaultRoute(physicalAdapters, defaults);
+}
 
 static std::string EmitYaml(const YAML::Node& n) { YAML::Emitter e; e << n; if (!e.good()) throw std::runtime_error(e.GetLastError()); return e.c_str(); }
+LanLink ParseLanLink(const std::string& text) {
+    if (text.empty()) return {};
+    std::istringstream input(text);
+    LanLink link;
+    std::string extra;
+    auto valid = [](const std::string& ip) {
+        IN_ADDR addr{};
+        if (ip.size() > 15 || ip.find_first_not_of("0123456789.") != std::string::npos
+            || InetPtonA(AF_INET, ip.c_str(), &addr) != 1) return false;
+        const auto first = ntohl(addr.s_addr) >> 24;
+        return first != 0 && first != 127 && first < 224;
+    };
+    if (!(input >> link.local >> link.remote) || (input >> extra) || !valid(link.local)
+        || !valid(link.remote) || link.local == link.remote)
+        throw std::runtime_error("请填写两个不同的单播 IPv4 地址，中间用空格分隔。清空可关闭专网直连。");
+    return link;
+}
 Settings ParseSettings(const YAML::Node& n) {
     Settings s;
     if (!n.IsMap()) throw std::runtime_error("Settings must be a mapping");
+    if (n["lan-link"]) s.lan = ParseLanLink(n["lan-link"].as<std::string>());
     s.subscription = n["subscription"].as<std::string>("");
     s.selected = n["selected"].as<std::string>("");
+    s.defaultAction = n["default-action"].as<std::string>("direct");
+    if (s.defaultAction != "direct" && s.defaultAction != "proxy" && s.defaultAction != "block")
+        throw std::runtime_error("default-action must be direct, proxy or block");
+    s.connectionLogging = n["connection-logging"].as<bool>(false);
+    s.ipv6Enabled = n["ipv6-enabled"].as<bool>(false);
+    if (n["fake-ip-exclusions"])
+        s.fakeIpExclusions = NormalizeFakeIpExclusions(n["fake-ip-exclusions"].as<std::vector<std::string>>());
     if (n["sources"]) {
         if (!n["sources"].IsSequence()) throw std::runtime_error("sources must be a sequence");
         for (const auto& item : n["sources"]) {
@@ -50,7 +184,16 @@ Settings ReadSettings(const fs::path& dir) {
 }
 void SaveSettings(const fs::path& dir, const Settings& s) {
     YAML::Node n;
+    if (!s.lan.empty()) {
+        const auto text = s.lan.local + " " + s.lan.remote;
+        ParseLanLink(text);
+        n["lan-link"] = text;
+    }
     n["subscription"] = s.subscription; n["selected"] = s.selected;
+    n["default-action"] = s.defaultAction;
+    n["connection-logging"] = s.connectionLogging;
+    n["ipv6-enabled"] = s.ipv6Enabled;
+    n["fake-ip-exclusions"] = NormalizeFakeIpExclusions(s.fakeIpExclusions);
     YAML::Node sources(YAML::NodeType::Sequence);
     for (const auto& source : s.sources) {
         YAML::Node item;
@@ -226,11 +369,31 @@ static std::pair<std::string, std::string> IpRule(std::string token) {
     }
     return {rule, ",no-resolve"};
 }
+std::vector<std::string> NormalizeFakeIpExclusions(const std::vector<std::string>& values) {
+    if (values.size() > 1024) throw std::runtime_error("fake-IP 排除列表最多支持 1024 项");
+    std::vector<std::string> result;
+    std::set<std::string> seen;
+    const std::regex domain(R"(^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$)");
+    for (auto value : values) {
+        auto first = value.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) continue;
+        value = value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return (char)tolower(c); });
+        auto host = value;
+        if (host.rfind("*.", 0) == 0 || host.rfind("+.", 0) == 0) host.erase(0, 2);
+        if (host.size() > 253 || !std::regex_match(host, domain))
+            throw std::runtime_error("无效的 fake-IP 排除项：" + value + "；请输入域名、*.example.com 或 +.example.com");
+        if (seen.insert(value).second) result.push_back(std::move(value));
+    }
+    return result;
+}
 std::string MakeConfig(const Settings& s, const std::string& body) {
     YAML::Node n;
-    n["mode"] = "rule"; n["log-level"] = "warning"; n["ipv6"] = true;
+    const bool ipv6 = s.ipv6Enabled;
+    n["mode"] = "rule"; n["log-level"] = s.connectionLogging ? "info" : "warning"; n["ipv6"] = ipv6;
     n["allow-lan"] = false; n["mixed-port"] = 0;
     n["find-process-mode"] = "always";
+    n["tcp-concurrent"] = true;
     n["geo-auto-update"] = false;
     n["profile"]["store-selected"] = false;
     n["profile"]["store-fake-ip"] = false;
@@ -246,14 +409,29 @@ std::string MakeConfig(const Settings& s, const std::string& body) {
     n["proxy-groups"].push_back(group);
     auto tun = n["tun"];
     tun["enable"] = true; tun["device"] = "FolderProxyTUN"; tun["stack"] = "mixed";
-    tun["auto-route"] = true; tun["strict-route"] = true; tun["auto-detect-interface"] = true;
+    tun["auto-route"] = true; tun["strict-route"] = true; tun["auto-detect-interface"] = false;
     tun["dns-hijack"].push_back("any:53"); tun["dns-hijack"].push_back("tcp://any:53");
     auto dns = n["dns"];
     dns["enable"] = true; dns["listen"] = "127.0.0.1:1053";
     dns["enhanced-mode"] = "fake-ip"; dns["fake-ip-range"] = "198.18.0.1/16";
-    dns["ipv6"] = true; dns["default-nameserver"].push_back("1.1.1.1");
+    dns["fake-ip-filter-mode"] = "blacklist";
+    dns["fake-ip-filter"] = NormalizeFakeIpExclusions(s.fakeIpExclusions);
+    dns["use-hosts"] = true;
+    n["hosts"]["localhost.weixin.qq.com"] = "127.0.0.1";
+    dns["ipv6"] = ipv6;
+    // Direct destinations and node bootstrap must use the active physical adapter's
+    // DNS, not a fixed public resolver that may be unreachable on this network.
+    std::string egressInterface;
+    for (const auto& server : DirectDnsServers(&egressInterface)) {
+        dns["default-nameserver"].push_back(server);
+        dns["direct-nameserver"].push_back(server);
+        dns["proxy-server-nameserver"].push_back(server);
+    }
+    // Bind to the same default-route adapter as DNS. Destination-based interface
+    // detection can select an offline on-link subnet on another physical adapter.
+    n["interface-name"] = egressInterface;
+    dns["direct-nameserver-follow-policy"] = false;
     dns["nameserver"].push_back("https://1.1.1.1/dns-query#FolderProxy-Only");
-    dns["proxy-server-nameserver"].push_back("https://1.1.1.1/dns-query");
     // Sniff TLS/HTTP/QUIC for applications using their own DNS or cached public IPs.
     auto sn = n["sniffer"]; sn["enable"] = true; sn["force-dns-mapping"] = true;
     sn["parse-pure-ip"] = true; sn["override-destination"] = true;
@@ -301,16 +479,19 @@ std::string MakeConfig(const Settings& s, const std::string& body) {
         legacy.folders = s.folders; legacy.suffixes = s.suffixes; legacy.keywords = s.keywords;
         if (!legacy.folders.empty() || !legacy.suffixes.empty() || !legacy.keywords.empty()) emitPolicy(legacy);
     }
-    n["rules"].push_back("MATCH,DIRECT");
+    const std::string defaultTarget = s.defaultAction == "proxy" ? "FolderProxy-Only"
+        : s.defaultAction == "block" ? "REJECT" : "DIRECT";
+    n["rules"].push_back("MATCH," + defaultTarget);
     return EmitYaml(n);
 }
-void CompileProfile(const fs::path& dir, bool refresh) {
+LanLink CompileProfile(const fs::path& dir, bool refresh) {
     auto s = ReadSettings(dir);
     auto body = ResolveSources(s, dir, refresh);
     auto config = MakeConfig(s, body);
     ValidateConfig(dir, config);
     if (refresh) { SaveSettings(dir, s); WriteSecret(dir / L"subscription.dat", body); }
     WriteFile(dir / L"config.yaml", config);
+    return s.lan;
 }
 void ValidateConfig(const fs::path& dir, const std::string& config) {
     auto candidate = dir / L"candidate.yaml";
@@ -345,12 +526,88 @@ void SelfTest() {
     Settings::Policy p3; p3.name = "Block test"; p3.action = "block"; p3.keywords = {"blocked"};
     s.policies = {p1, p2, p3};
     auto text = MakeConfig(s, body); auto n = YAML::Load(text);
+    if (n["hosts"]["localhost.weixin.qq.com"].as<std::string>() != "127.0.0.1"
+        || n["dns"]["fake-ip-filter"].as<std::vector<std::string>>()
+            != std::vector<std::string>{"localhost.weixin.qq.com"})
+        throw std::runtime_error("WeChat loopback endpoint must bypass fake-IP and remain local");
+    auto exclusions = s;
+    exclusions.fakeIpExclusions = {" Example.COM ", "*.Example.org", "+.Example.net", "example.com", ""};
+    const std::vector<std::string> expectedExclusions{"example.com", "*.example.org", "+.example.net"};
+    auto excludedConfig = YAML::Load(MakeConfig(exclusions, body));
+    if (excludedConfig["dns"]["fake-ip-filter"].as<std::vector<std::string>>() != expectedExclusions
+        || excludedConfig["dns"]["fake-ip-filter-mode"].as<std::string>() != "blacklist"
+        || !excludedConfig["dns"]["use-hosts"].as<bool>()
+        || excludedConfig["rules"].as<std::vector<std::string>>() != n["rules"].as<std::vector<std::string>>()
+        || ParseSettings(YAML::Load("selected: TestNode")).fakeIpExclusions != s.fakeIpExclusions
+        || !ParseSettings(YAML::Load("fake-ip-exclusions: []")).fakeIpExclusions.empty())
+        throw std::runtime_error("Fake-IP exclusion normalization, migration or routing test failed");
+    exclusions.fakeIpExclusions.clear();
+    if (!YAML::Load(MakeConfig(exclusions, body))["dns"]["fake-ip-filter"].IsSequence()
+        || YAML::Load(MakeConfig(exclusions, body))["dns"]["fake-ip-filter"].size() != 0)
+        throw std::runtime_error("Explicit empty fake-IP exclusion list must be preserved");
+    for (const auto* token : {"https://example.com", "example.com:443", "example.com,DIRECT", "a..com", "foo*bar.com", "-bad.com"}) {
+        try {
+            NormalizeFakeIpExclusions({token});
+            throw std::logic_error("Invalid fake-IP exclusion was accepted");
+        } catch (const std::logic_error&) { throw; }
+        catch (const std::runtime_error&) {}
+    }
+    auto physicalDns = DirectDnsServers();
+    if (n["dns"]["nameserver"].size() != 1
+        || n["dns"]["nameserver"][0].as<std::string>() != "https://1.1.1.1/dns-query#FolderProxy-Only"
+        || n["dns"]["direct-nameserver"].as<std::vector<std::string>>() != physicalDns
+        || n["dns"]["default-nameserver"].as<std::vector<std::string>>() != physicalDns
+        || n["dns"]["proxy-server-nameserver"].as<std::vector<std::string>>() != physicalDns
+        || n["dns"]["direct-nameserver-follow-policy"].as<bool>())
+        throw std::runtime_error("Split proxy/direct DNS resolver test failed");
+    if (n["ipv6"].as<bool>() || n["dns"]["ipv6"].as<bool>())
+        throw std::runtime_error("IPv6 must be disabled by default");
+    auto ipv6Settings = s; ipv6Settings.ipv6Enabled = true;
+    auto enabledIpv6 = YAML::Load(MakeConfig(ipv6Settings, body));
+    if (!enabledIpv6["ipv6"].as<bool>() || !enabledIpv6["dns"]["ipv6"].as<bool>())
+        throw std::runtime_error("User-enabled core and DNS IPv6 settings must stay in sync");
+    if (BestAdapterDns({{200, {"backup"}}, {5, {}}, {10, {"primary", "secondary"}}})
+        != std::vector<std::string>{"primary", "secondary"}) throw std::runtime_error("Default-route DNS preference failed");
+    std::string selectedInterface;
+    auto selectedDns = BestAdapterDns({{55, {"usb-dns"}, "usb"}, {25, {"uplink-dns"}, "uplink"}}, &selectedInterface);
+    if (selectedInterface != "uplink" || selectedDns != std::vector<std::string>{"uplink-dns"}
+        || n["interface-name"].as<std::string>() != PhysicalEgressInterface()
+        || n["tun"]["auto-detect-interface"].as<bool>() || !n["tcp-concurrent"].as<bool>())
+        throw std::runtime_error("Physical default-route egress binding/concurrent dialing failed");
+    if (HasPhysicalIpv6DefaultRoute({1}, {2}) || !HasPhysicalIpv6DefaultRoute({1, 2}, {2}))
+        throw std::runtime_error("Physical IPv6 default-route detection failed");
+    if (!ParseSettings(YAML::Load("selected: TestNode\nipv6-enabled: true")).ipv6Enabled
+        || ParseSettings(YAML::Load("selected: TestNode")).ipv6Enabled)
+        throw std::runtime_error("IPv6 setting persistence/default migration failed");
+    for (const auto* ip : {"127.0.0.1", "0.0.0.0", "198.18.0.1", "198.19.0.1", "224.0.0.1", "169.254.1.1"}) {
+        SOCKADDR_IN addr{}; addr.sin_family = AF_INET; InetPtonA(AF_INET, ip, &addr.sin_addr);
+        if (!DnsEndpoint(reinterpret_cast<SOCKADDR*>(&addr)).empty()) throw std::runtime_error("Unsafe DNS endpoint accepted");
+    }
+    SOCKADDR_IN localDns{}; localDns.sin_family = AF_INET; InetPtonA(AF_INET, "10.10.10.10", &localDns.sin_addr);
+    if (DnsEndpoint(reinterpret_cast<SOCKADDR*>(&localDns)) != "udp://10.10.10.10:53") throw std::runtime_error("LAN DNS formatting failed");
     if (n["rules"].size() != 12 || n["rules"][0].as<std::string>() != "DOMAIN-SUFFIX,anthropic.com,DIRECT"
         || n["rules"][2].as<std::string>().find("PROCESS-PATH-REGEX,") != 0
         || n["rules"][2].as<std::string>().find(",FolderProxy-Only") == std::string::npos
         || n["rules"][3].as<std::string>().find(",REJECT") == std::string::npos
         || n["rules"][10].as<std::string>() != "DOMAIN-KEYWORD,blocked,REJECT"
         || n["rules"][11].as<std::string>() != "MATCH,DIRECT") throw std::runtime_error("Policy order/action test failed");
+    auto unmatched = s;
+    unmatched.defaultAction = "block";
+    auto blockDefault = YAML::Load(MakeConfig(unmatched, body));
+    if (blockDefault["rules"][blockDefault["rules"].size() - 1].as<std::string>() != "MATCH,REJECT")
+        throw std::runtime_error("Unmatched block action test failed");
+    unmatched.defaultAction = "proxy";
+    auto proxyDefault = YAML::Load(MakeConfig(unmatched, body));
+    if (proxyDefault["rules"][proxyDefault["rules"].size() - 1].as<std::string>() != "MATCH,FolderProxy-Only")
+        throw std::runtime_error("Unmatched proxy action test failed");
+    if (ParseSettings(YAML::Load("default-action: block")).defaultAction != "block"
+        || ParseSettings(YAML::Load("selected: TestNode")).defaultAction != "direct")
+        throw std::runtime_error("Unmatched action setting migration test failed");
+    unmatched.connectionLogging = true;
+    auto loggedConfig = YAML::Load(MakeConfig(unmatched, body));
+    if (loggedConfig["log-level"].as<std::string>() != "info"
+        || YAML::Load(MakeConfig(s, body))["log-level"].as<std::string>() != "warning")
+        throw std::runtime_error("Optional connection logging level test failed");
     auto dedicated = s;
     dedicated.policies[1].node = "SecondNode";
     const auto twoNodes = body + "  - {name: SecondNode, type: socks5, server: 127.0.0.1, port: 10, udp: false}\n";
@@ -436,11 +693,25 @@ void SelfTest() {
     if (parsedSources.sources.size() != 1 || parsedSources.sources[0].body != "cached") throw std::runtime_error("Source parsing test failed");
     auto roundTrip = mergedSettings;
     roundTrip.policies = {ipAllow, sourcePolicy}; roundTrip.policies[1].ips = ipProxy.ips;
-    auto roundTripDir = ExeDir().parent_path() / L".codex" / L"tmp" / L"settings-roundtrip";
+    roundTrip.defaultAction = "proxy"; roundTrip.connectionLogging = true; roundTrip.ipv6Enabled = true;
+    roundTrip.fakeIpExclusions = expectedExclusions;
+    TestLanPermit();
+    roundTrip.lan = ParseLanLink("192.0.2.10 192.0.2.11");
+    if (!ParseSettings(YAML::Load("selected: TestNode")).lan.empty() || !ParseLanLink("").empty())
+        throw std::runtime_error("LAN link must be opt-in");
+    for (auto invalid : {"192.0.2.10", "0.0.0.0 192.0.2.1", "192.0.2.1 192.0.2.1", "192.0.2.1 192.0.2.0/24",
+                         "192.0.2.1 192.0.2.2 192.0.2.3", "192.0.2.1 224.0.0.1", "::1 192.0.2.2"}) {
+        try { ParseLanLink(invalid); } catch (const std::runtime_error&) { continue; }
+        throw std::runtime_error("Invalid LAN link accepted");
+    }
+    auto roundTripDir = fs::current_path() / L".codex" / L"tmp" / L"settings-roundtrip";
     SaveSettings(roundTripDir, roundTrip);
     auto restored = ReadSettings(roundTripDir);
     auto restoredBody = ResolveSources(restored, roundTripDir, false);
-    if (restoredBody != merged || MakeConfig(restored, restoredBody) != MakeConfig(roundTrip, merged))
+    if (restored.lan.local != "192.0.2.10" || restored.lan.remote != "192.0.2.11")
+        throw std::runtime_error("LAN link persistence failed");
+    if (restoredBody != merged || !restored.ipv6Enabled || restored.fakeIpExclusions != expectedExclusions
+        || MakeConfig(restored, restoredBody) != MakeConfig(roundTrip, merged))
         throw std::runtime_error("Encrypted source/node/IP policy persistence test failed");
     auto rejectSources = [](const std::vector<Settings::Source>& list) {
         try { MergeSources(list); } catch (const std::exception&) { return; }
@@ -460,6 +731,9 @@ void SelfTest() {
     bad = s; bad.policies[0].suffixes.clear(); bad.policies[0].keywords.clear(); reject(bad, body);
     try { ParseSettings(YAML::Load("policies: invalid")); throw std::logic_error("Malformed policies were accepted"); }
     catch (const YAML::Exception&) { throw; }
+    catch (const std::logic_error&) { throw; }
+    catch (const std::runtime_error&) {}
+    try { ParseSettings(YAML::Load("default-action: fallback")); throw std::logic_error("Invalid unmatched action was accepted"); }
     catch (const std::logic_error&) { throw; }
     catch (const std::runtime_error&) {}
     reject(s, "proxies: [{name: TestNode, type: direct}]");

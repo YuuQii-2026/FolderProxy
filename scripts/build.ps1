@@ -1,4 +1,4 @@
-param([switch]$Clean)
+param([switch]$Clean, [string]$OutputPath)
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -7,6 +7,8 @@ $deps = Join-Path $work 'deps'
 $obj  = Join-Path $work 'obj'
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $obj, $dist | Out-Null
+$outputExe = if ($OutputPath) { [IO.Path]::GetFullPath($OutputPath) } else { Join-Path $dist 'FolderProxy.exe' }
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outputExe) | Out-Null
 
 if ($Clean) {
     Get-ChildItem -LiteralPath $obj -File -ErrorAction SilentlyContinue | Remove-Item -Force
@@ -42,7 +44,7 @@ $response = @(
     ('/I"' + (Join-Path $yaml 'include') + '"'),
     ('/I"' + (Join-Path $yaml 'src') + '"'),
     ('/Fo"' + $obj + '\\"'),
-    ('/Fe"' + (Join-Path $dist 'FolderProxy.exe') + '"')
+    ('/Fe"' + $outputExe + '"')
 )
 $response += $sources | ForEach-Object { '"' + $_ + '"' }
 $response += @(
@@ -64,4 +66,4 @@ try {
     Pop-Location
 }
 
-Get-Item -LiteralPath (Join-Path $dist 'FolderProxy.exe') | Select-Object FullName, Length
+Get-Item -LiteralPath $outputExe | Select-Object FullName, Length

@@ -173,3 +173,102 @@ UINT64 TunLuid() {
     if (GetIfEntry2(&row) != NO_ERROR || row.OperStatus != IfOperStatusUp) return 0;
     return luid.Value;
 }
+
+// Only use an existing on-link route. Never change Windows routes or authorize a gateway.
+static SOCKADDR_INET LanAddress(const std::string& ip) {
+    SOCKADDR_INET address{};
+    address.Ipv4.sin_family = AF_INET;
+    if (InetPtonA(AF_INET, ip.c_str(), &address.Ipv4.sin_addr) != 1)
+        throw std::runtime_error("Invalid LAN IPv4 address");
+    return address;
+}
+UINT64 LanInterface(const LanLink& link) {
+    if (link.empty()) return 0;
+    auto dst = LanAddress(link.remote), local = LanAddress(link.local);
+    DWORD index{};
+    Check(GetBestInterfaceEx(reinterpret_cast<SOCKADDR*>(&dst), &index), "Find LAN interface");
+    MIB_IPFORWARD_ROW2 route{};
+    SOCKADDR_INET src{};
+    Check(GetBestRoute2(nullptr, index, nullptr, &dst, 0, &route, &src), "Read LAN route");
+    MIB_IF_ROW2 adapter{};
+    adapter.InterfaceIndex = index;
+    Check(GetIfEntry2(&adapter), "Read LAN interface");
+    if (!adapter.InterfaceAndOperStatusFlags.HardwareInterface || adapter.OperStatus != IfOperStatusUp
+        || !adapter.InterfaceLuid.Value || adapter.InterfaceLuid.Value != route.InterfaceLuid.Value
+        || route.NextHop.si_family != AF_INET || route.NextHop.Ipv4.sin_addr.s_addr != INADDR_ANY
+        || route.DestinationPrefix.PrefixLength == 0 || src.si_family != AF_INET
+        || src.Ipv4.sin_addr.s_addr != local.Ipv4.sin_addr.s_addr)
+        throw std::runtime_error("目标当前未通过指定的本机 IPv4 和物理网卡直接到达，请检查专网连接。");
+    return adapter.InterfaceLuid.Value;
+}
+
+// The filter and its backing storage must live together until FwpmFilterAdd0 returns.
+struct LanFilter {
+    FWPM_FILTER0 filter{};
+    FWPM_FILTER_CONDITION0 conditions[3]{};
+    UINT64 luid;
+    LanFilter(const LanLink& link, UINT64 id) : luid(id) {
+        filter.providerKey = &provider;
+        filter.subLayerKey = sublayer;
+        filter.layerKey = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+        filter.displayData.name = const_cast<wchar_t*>(L"FolderProxy: dedicated LAN peer");
+        filter.action.type = FWP_ACTION_PERMIT;
+        filter.weight.type = FWP_UINT8;
+        filter.weight.uint8 = 14;
+        conditions[0].fieldKey = FWPM_CONDITION_IP_LOCAL_ADDRESS;
+        conditions[1].fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+        conditions[2].fieldKey = FWPM_CONDITION_IP_NEXTHOP_INTERFACE;
+        for (auto& c : conditions) c.matchType = FWP_MATCH_EQUAL;
+        conditions[0].conditionValue.type = conditions[1].conditionValue.type = FWP_UINT32;
+        conditions[0].conditionValue.uint32 = ntohl(LanAddress(link.local).Ipv4.sin_addr.s_addr);
+        conditions[1].conditionValue.uint32 = ntohl(LanAddress(link.remote).Ipv4.sin_addr.s_addr);
+        conditions[2].conditionValue.type = FWP_UINT64;
+        conditions[2].conditionValue.uint64 = &luid;
+        filter.numFilterConditions = 3;
+        filter.filterCondition = conditions;
+    }
+};
+void TestLanPermit() {
+    LanFilter spec({"192.0.2.10", "192.0.2.11"}, 123);
+    const auto& f = spec.filter;
+    auto c = f.filterCondition;
+    if (f.flags || f.numFilterConditions != 3 || f.action.type != FWP_ACTION_PERMIT
+        || !IsEqualGUID(f.layerKey, FWPM_LAYER_ALE_AUTH_CONNECT_V4) || !IsEqualGUID(f.subLayerKey, sublayer)
+        || f.weight.uint8 <= 10 || !IsEqualGUID(c[0].fieldKey, FWPM_CONDITION_IP_LOCAL_ADDRESS)
+        || !IsEqualGUID(c[1].fieldKey, FWPM_CONDITION_IP_REMOTE_ADDRESS)
+        || !IsEqualGUID(c[2].fieldKey, FWPM_CONDITION_IP_NEXTHOP_INTERFACE)
+        || c[0].conditionValue.uint32 != 0xc000020a || c[1].conditionValue.uint32 != 0xc000020b
+        || *c[2].conditionValue.uint64 != 123 || LanInterface({}) != 0)
+        throw std::runtime_error("LAN peer filter scope failed");
+    for (const auto& condition : spec.conditions)
+        if (condition.matchType != FWP_MATCH_EQUAL) throw std::runtime_error("LAN peer must be exact");
+}
+LanPermit::~LanPermit() { Reset(); }
+void LanPermit::Reset() {
+    if (session) FwpmEngineClose0(session);
+    session = nullptr;
+    active = 0;
+}
+void LanPermit::Refresh(const LanLink& link) {
+    if (link.empty()) { Reset(); return; }
+    try {
+        const auto id = LanInterface(link);
+        if (active == id) return;
+        Reset();
+        // A dynamic session removes its own permit on close or service termination.
+        FWPM_SESSION0 options{};
+        options.flags = FWPM_SESSION_FLAG_DYNAMIC;
+        Check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &options, &session), "Open LAN session");
+        LanFilter spec(link, id);
+        Check(FwpmFilterAdd0(session, &spec.filter, nullptr, nullptr), "Apply LAN peer");
+        active = id;
+        lastError.clear();
+        Log("LAN peer active: " + link.local + " -> " + link.remote + ", interface LUID=" + std::to_string(id));
+    } catch (const std::exception& ex) {
+        Reset();
+        if (lastError != ex.what()) {
+            lastError = ex.what();
+            Log("LAN peer inactive: " + lastError);
+        }
+    }
+}

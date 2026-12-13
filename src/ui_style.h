@@ -498,4 +498,180 @@ inline void GetStatusColors(int tone, COLORREF& fill, COLORREF& border, COLORREF
     }
 }
 
+struct ToggleMeta {
+    COLORREF parentBg = kCard;
+    HFONT font{};
+    int dpi = 96;
+    bool hovered = false;
+};
+
+inline std::unordered_map<HWND, ToggleMeta>& ToggleRegistry() {
+    static std::unordered_map<HWND, ToggleMeta> reg;
+    return reg;
+}
+
+inline void PaintFluentToggle(HWND hwnd, HDC hdc) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    ToggleMeta meta{};
+    if (auto it = ToggleRegistry().find(hwnd); it != ToggleRegistry().end()) meta = it->second;
+
+    bool checked  = (SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    bool disabled = !IsWindowEnabled(hwnd);
+    bool hovered  = meta.hovered && !disabled;
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
+    HBRUSH bgBrush = CreateSolidBrush(meta.parentBg);
+    FillRect(mem, &rc, bgBrush);
+    DeleteObject(bgBrush);
+
+    int trackW = Scale(42, meta.dpi);
+    int trackH = Scale(22, meta.dpi);
+    int trackX = w - trackW - Scale(2, meta.dpi);
+    int trackY = (h - trackH) / 2;
+
+    COLORREF trackFill{}, trackBorder{}, knobCol = RGB(255, 255, 255);
+    if (disabled) {
+        trackFill   = checked ? RGB(191, 219, 254) : RGB(241, 245, 249);
+        trackBorder = checked ? RGB(191, 219, 254) : RGB(226, 232, 240);
+    } else if (checked) {
+        trackFill   = hovered ? RGB(29, 78, 216) : kAccent;
+        trackBorder = trackFill;
+    } else {
+        trackFill   = hovered ? RGB(226, 232, 240) : RGB(241, 245, 249);
+        trackBorder = hovered ? RGB(148, 163, 184) : RGB(203, 213, 225);
+    }
+
+    {
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        Gdiplus::GraphicsPath track;
+        AddRoundedRect(track, (float)trackX + 0.5f, (float)trackY + 0.5f,
+                       (float)trackW - 1.0f, (float)trackH - 1.0f, (float)trackH * 0.5f);
+        Gdiplus::SolidBrush tb(ToGdip(trackFill));
+        g.FillPath(&tb, &track);
+        Gdiplus::Pen tp(ToGdip(trackBorder), 1.0f);
+        g.DrawPath(&tp, &track);
+
+        float pad = (float)Scale(3, meta.dpi);
+        float knobD = (float)trackH - pad * 2.0f;
+        float knobX = checked ? ((float)(trackX + trackW) - pad - knobD) : ((float)trackX + pad);
+        float knobY = (float)trackY + pad;
+
+        if (!checked && !disabled) {
+            Gdiplus::SolidBrush ks(Gdiplus::Color(28, 15, 23, 42));
+            g.FillEllipse(&ks, knobX, knobY + 1.0f, knobD, knobD);
+        }
+        Gdiplus::SolidBrush kb(ToGdip(checked || disabled ? knobCol : RGB(255, 255, 255)));
+        g.FillEllipse(&kb, knobX, knobY, knobD, knobD);
+        if (!checked) {
+            Gdiplus::Pen kp(Gdiplus::Color(40, 15, 23, 42), 1.0f);
+            g.DrawEllipse(&kp, knobX, knobY, knobD, knobD);
+        }
+    }
+
+    // Concise ON/OFF status text on left of the switch
+    const wchar_t* stateLabel = checked ? L"已开启" : L"已关闭";
+    RECT tr{0, 0, trackX - Scale(8, meta.dpi), h};
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, disabled ? RGB(148, 163, 184) : (checked ? kAccentDark : kTextMuted));
+    HGDIOBJ oldF = SelectObject(mem, meta.font);
+    DrawTextW(mem, stateLabel, (int)wcslen(stateLabel), &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(mem, oldF);
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+inline LRESULT CALLBACK ToggleSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    auto& reg = ToggleRegistry();
+    auto it = reg.find(hwnd);
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        PaintFluentToggle(hwnd, hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case BM_SETCHECK:
+    case BM_SETSTATE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_KEYDOWN:
+    case WM_KEYUP: {
+        LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+        HDC dc = GetDC(hwnd);
+        if (dc) { PaintFluentToggle(hwnd, dc); ReleaseDC(hwnd, dc); }
+        return r;
+    }
+    case WM_ENABLE:
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS: {
+        LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return r;
+    }
+    case WM_MOUSEMOVE:
+        if (it != reg.end() && !it->second.hovered) {
+            it->second.hovered = true;
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (it != reg.end() && it->second.hovered) {
+            it->second.hovered = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    case WM_SETCURSOR:
+        if (IsWindowEnabled(hwnd)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_NCDESTROY:
+        reg.erase(hwnd);
+        RemoveWindowSubclass(hwnd, ToggleSubclassProc, 2);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+inline HWND CreateFluentToggle(HWND parent, HINSTANCE instance, const wchar_t* accessibleName, int id,
+                               COLORREF parentBg, HFONT font, int dpi) {
+    HWND hwnd = CreateWindowExW(0, L"BUTTON", accessibleName,
+        WS_CHILD | BS_AUTOCHECKBOX | WS_TABSTOP,
+        0, 0, 10, 10, parent, (HMENU)(INT_PTR)id, instance, nullptr);
+    SendMessageW(hwnd, WM_SETFONT, (WPARAM)font, TRUE);
+    ToggleRegistry()[hwnd] = ToggleMeta{parentBg, font, dpi, false};
+    SetWindowSubclass(hwnd, ToggleSubclassProc, 2, 0);
+    return hwnd;
+}
+
+inline void UpdateToggleStyle(HWND hwnd, HFONT font, int dpi) {
+    auto& reg = ToggleRegistry();
+    if (auto it = reg.find(hwnd); it != reg.end()) {
+        it->second.font = font;
+        it->second.dpi = dpi;
+    }
+    SendMessageW(hwnd, WM_SETFONT, (WPARAM)font, TRUE);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 } // namespace ui
