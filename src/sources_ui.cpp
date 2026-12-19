@@ -2,22 +2,29 @@
 #include "ui_style.h"
 #include <shobjidl.h>
 #include <memory>
-#include <thread>
+#include <future>
 
 namespace {
-enum { Add = 601, Replace, Remove, Browse, Fresh, Accept, Cancel, Table, NewItem, Done = WM_APP + 30 };
-struct SourceResult { Settings::Source source; std::string error; int replace{-1}; };
+enum { Add = 601, Replace, Remove, Browse, Fresh, Accept, Cancel, Table, NewItem };
+struct SourceResult {
+    std::vector<Settings::Source> sources;
+    std::vector<size_t> counts;
+    sub::Usage usage;
+    int index;
+};
 struct Editor {
     HWND owner{}, table{}, name{}, type{}, location{};
     ui::FontSet fonts{};
     HBRUSH brushCanvas{}, brushCard{}, brushDisabled{};
     HICON iconBig{}, iconSmall{};
     int dpi{96}, editing{-1};
-    bool accepted{}, busy{};
+    bool accepted{}, busy{}, preview{};
+    std::future<SourceResult> pending;
     std::wstring statusText{L"文件以加密快照保存；确定后请在主窗口点击“保存并应用”生效。"};
     int statusTone{0}; // 0=neutral, 1=green, 2=amber, 3=red
     RECT cardList{}, tableFrame{}, cardEdit{}, nameBox{}, locBox{}, footer{};
     std::vector<Settings::Source> sources;
+    std::vector<size_t> counts;
     std::vector<HWND> controls;
     int S(int value) const { return ui::Scale(value, dpi); }
 };
@@ -41,12 +48,8 @@ void Refresh(Editor& e, int selection = -1) {
         LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = i; item.pszText = name.data();
         ListView_InsertItem(e.table, &item);
         SetCell(e.table, i, 1, source.kind == "file" ? L"节点文件" : L"HTTPS 订阅");
-        SetCell(e.table, i, 2, std::to_wstring(NodeNames(source.body).size()));
-        auto location = Wide(source.location);
-        if (source.kind == "https") {
-            auto query = location.find(L'?'); if (query != std::wstring::npos) location = location.substr(0, query) + L"?***";
-        }
-        SetCell(e.table, i, 3, location);
+        SetCell(e.table, i, 2, std::to_wstring(e.counts[i]));
+        SetCell(e.table, i, 3, source.kind == "https" ? SubscriptionLabel(source.location) : Wide(source.location));
     }
     if (selection >= 0) ListView_SetItemState(e.table, selection, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     SendMessageW(e.table, WM_SETREDRAW, TRUE, 0);
@@ -58,13 +61,14 @@ void Reset(Editor& e) {
 }
 std::string NewId() {
     GUID guid{}; Check(CoCreateGuid(&guid), "Create source id");
-    wchar_t value[40]{}; StringFromGUID2(guid, value, 40);
+    wchar_t value[40]{};
+    if (!StringFromGUID2(guid, value, 40)) throw std::runtime_error("Cannot format source id");
     auto result = Utf8(std::wstring(value + 1, 36));
     std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) { return (char)tolower(c); });
     return result;
 }
 void Load(Editor& e, int index) {
-    if (index < 0) return;
+    if (index < 0 || index >= (int)e.sources.size()) return;
     e.editing = index; const auto& source = e.sources[index];
     SetWindowTextW(e.name, Wide(source.name).c_str()); SetWindowTextW(e.location, Wide(source.location).c_str());
     SendMessageW(e.type, CB_SETCURSEL, source.kind == "file" ? 1 : 0, 0);
@@ -79,28 +83,29 @@ void BeginFetch(HWND hwnd, Editor& e, bool replace) {
     trim(name); trim(location);
     if (name.empty() || location.empty()) throw std::runtime_error("请填写来源名称和订阅链接或文件路径");
     if (replace && (e.editing < 0 || e.editing >= (int)e.sources.size())) throw std::runtime_error("请先选择要更新的来源");
+    if (!replace && e.sources.size() >= 64) throw std::runtime_error("最多可添加 64 个来源");
     Settings::Source source;
     source.id = replace ? e.sources[e.editing].id : NewId();
     source.name = Utf8(name); source.location = Utf8(location);
     source.kind = SendMessageW(e.type, CB_GETCURSEL, 0, 0) == 1 ? "file" : "https";
-    int index = replace ? e.editing : -1;
+    if (replace && source.kind == "https") source.refreshMinutes = e.sources[e.editing].refreshMinutes;
+    if (source.kind == "https" && e.preview) throw std::runtime_error("预览模式不请求在线订阅，可选择本地节点文件");
+    int index = replace ? e.editing : (int)e.sources.size();
+    if (!SetTimer(hwnd, 1, 100, nullptr)) throw std::runtime_error("Cannot start source progress timer");
+    try {
+        e.pending = std::async(std::launch::async, [candidate = e.sources, source = std::move(source), index]() mutable {
+            FetchSource(source);
+            if (index == (int)candidate.size()) candidate.push_back(std::move(source));
+            else candidate[index] = std::move(source);
+            auto catalog = IndexSources(candidate);
+            auto usage = catalog.UsageAt(candidate, index);
+            return SourceResult{std::move(candidate), std::move(catalog.counts), usage, index};
+        });
+    } catch (...) { KillTimer(hwnd, 1); throw; }
     e.busy = true;
     for (HWND control : e.controls) EnableWindow(control, FALSE);
     SetStatus(hwnd, e, L"正在读取并校验节点，请稍候…", 2);
     InvalidateRect(hwnd, nullptr, FALSE);
-    std::thread([hwnd, source, index] () mutable {
-        auto result = std::make_unique<SourceResult>(); result->replace = index;
-        try {
-            if (source.kind == "https") source.body = Download(Wide(source.location));
-            else {
-                auto path = fs::path(Wide(source.location));
-                if (fs::file_size(path) > 8 * 1024 * 1024) throw std::runtime_error("节点文件不能超过 8 MiB");
-                source.body = ReadFile(path);
-            }
-            MergeSources({source}); result->source = std::move(source);
-        } catch (const std::exception& error) { result->error = error.what(); }
-        if (PostMessageW(hwnd, Done, 0, (LPARAM)result.get())) result.release();
-    }).detach();
 }
 void BrowseFile(HWND hwnd, Editor& e) {
     IFileOpenDialog* dialog{};
@@ -251,8 +256,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
                                   hwnd, nullptr, instance, nullptr);
         SendMessageW(e->type, WM_SETFONT, (WPARAM)e->fonts.body, TRUE);
         SetWindowTheme(e->type, L"Explorer", nullptr);
-        SendMessageW(e->type, CB_SETITEMHEIGHT, (WPARAM)-1, e->S(28));
-        SendMessageW(e->type, CB_SETITEMHEIGHT, 0, e->S(24));
+        ui::StyleCombo(e->type, e->dpi);
         for (const auto* value : {L"HTTPS 订阅", L"节点文件"}) SendMessageW(e->type, CB_ADDSTRING, 0, (LPARAM)value);
         SendMessageW(e->type, CB_SETCURSEL, 0, 0);
         e->controls.push_back(e->type);
@@ -272,7 +276,8 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         makeBtn(L"取消", Cancel, ui::BtnKind::Secondary, ui::kCanvas, W - M - e->S(100), e->footer.top, e->S(100), e->S(36));
         makeBtn(L"确定", Accept, ui::BtnKind::Primary, ui::kCanvas, W - M - e->S(212), e->footer.top, e->S(102), e->S(36));
 
-        Refresh(*e);
+        Refresh(*e, e->editing);
+        if (e->editing >= 0) ListView_EnsureVisible(e->table, e->editing, FALSE);
         return 0;
     }
     case WM_ERASEBKGND:
@@ -321,21 +326,27 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
-    case Done: {
-        std::unique_ptr<SourceResult> result((SourceResult*)lp);
+    case WM_TIMER: {
+        if (wp != 1 || !e->pending.valid() ||
+            e->pending.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return 0;
+        KillTimer(hwnd, 1);
         e->busy = false; for (HWND control : e->controls) EnableWindow(control, TRUE);
         InvalidateRect(hwnd, nullptr, FALSE);
-        if (!result->error.empty()) {
+        try {
+            auto result = e->pending.get();
+            e->sources = std::move(result.sources);
+            e->counts = std::move(result.counts);
+            Refresh(*e, result.index); Load(*e, result.index);
+            auto status = std::to_wstring(e->counts[result.index]) + L" 个节点";
+            if (e->sources[result.index].kind == "https") {
+                if (auto left = result.usage.Left()) status += L" · 剩余 " + sub::Bytes(*left);
+                if (result.usage.expire.value_or(0)) status += L" · 到期 " + sub::Date(*result.usage.expire);
+            }
+            SetStatus(hwnd, *e, status + L"。确定后请“保存并应用”。", 1);
+        } catch (const std::exception& error) {
             SetStatus(hwnd, *e, L"读取失败，原来源保持不变。", 3);
-            MessageBoxW(hwnd, Wide(result->error).c_str(), L"来源读取失败", MB_OK | MB_ICONERROR); return 0;
+            MessageBoxW(hwnd, DisplayText(error.what()).c_str(), L"来源读取失败", MB_OK | MB_ICONERROR);
         }
-        auto candidate = e->sources;
-        int index = result->replace;
-        if (index < 0) { index = (int)candidate.size(); candidate.push_back(std::move(result->source)); }
-        else candidate[index] = std::move(result->source);
-        try { MergeSources(candidate); e->sources = std::move(candidate); Refresh(*e, index); Load(*e, index);
-              SetStatus(hwnd, *e, L"节点已校验并暂存。点击“确定”后，在主窗口点击“保存并应用”。", 1); }
-        catch (const std::exception& error) { MessageBoxW(hwnd, Wide(error.what()).c_str(), L"来源未添加", MB_OK | MB_ICONERROR); }
         return 0;
     }
     case WM_COMMAND:
@@ -355,27 +366,33 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             case Remove: {
                 int index = ListView_GetNextItem(e->table, -1, LVNI_SELECTED);
                 if (index >= 0 && MessageBoxW(hwnd, L"移除此来源？使用它的配置需要重新选择节点，原文件不会删除。", L"移除来源", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
-                    e->sources.erase(e->sources.begin() + index); Reset(*e); Refresh(*e);
+                    e->sources.erase(e->sources.begin() + index);
+                    e->counts.erase(e->counts.begin() + index);
+                    Reset(*e); Refresh(*e);
                 }
                 break;
             }
             case Accept:
-                MergeSources(e->sources); e->accepted = true; DestroyWindow(hwnd); break;
+                if (e->sources.empty()) throw std::runtime_error("请至少保留一个可用来源");
+                e->accepted = true; DestroyWindow(hwnd); break;
             case IDCANCEL:
             case Cancel: DestroyWindow(hwnd); break;
             }
-        } catch (const std::exception& error) { MessageBoxW(hwnd, Wide(error.what()).c_str(), L"节点来源", MB_OK | MB_ICONERROR); }
+        } catch (const std::exception& error) { MessageBoxW(hwnd, DisplayText(error.what()).c_str(), L"节点来源", MB_OK | MB_ICONERROR); }
         return 0;
     case WM_CLOSE: if (!e->busy) DestroyWindow(hwnd); return 0;
     }
     return DefWindowProcW(hwnd, message, wp, lp);
 }
 }
-bool ManageSources(HWND owner, Settings& settings, HFONT /*font*/, int dpi) {
+bool ManageSources(HWND owner, Settings& settings, const NodeCatalog& catalog, int dpi, bool preview, int selected) {
     Editor editor;
     editor.owner = owner;
     editor.dpi = dpi;
-    editor.sources = settings.sources;
+    editor.preview = preview;
+    editor.sources = std::move(settings.sources);
+    if (selected >= 0 && selected < (int)editor.sources.size()) editor.editing = selected;
+    editor.counts = catalog.counts;
     editor.fonts.Create(dpi);
     editor.brushCanvas = CreateSolidBrush(ui::kCanvas);
     editor.brushCard = CreateSolidBrush(ui::kCard);
@@ -385,7 +402,7 @@ bool ManageSources(HWND owner, Settings& settings, HFONT /*font*/, int dpi) {
 
     auto instance = (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE);
     WNDCLASSW cls{}; cls.lpfnWndProc = Proc; cls.hInstance = instance; cls.lpszClassName = L"FolderProxySources";
-    cls.hCursor = LoadCursorW(nullptr, IDC_ARROW); cls.hbrBackground = editor.brushCanvas; RegisterClassW(&cls);
+    cls.hCursor = LoadCursorW(nullptr, IDC_ARROW); RegisterClassW(&cls);
 
     RECT bounds{0, 0, editor.S(760), editor.S(616)}, parent{}; GetWindowRect(owner, &parent);
     DWORD style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;

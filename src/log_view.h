@@ -26,56 +26,71 @@ struct FileStamp {
     bool exists = false;
     ULONGLONG size = 0;
     ULONGLONG mtime = 0;
+    ULONGLONG fileId = 0;
+    DWORD volume = 0;
+    bool SameFile(const FileStamp& o) const {
+        return exists && o.exists && volume == o.volume && fileId == o.fileId;
+    }
     bool operator==(const FileStamp& o) const {
-        return exists == o.exists && size == o.size && mtime == o.mtime;
+        return (!exists && !o.exists) || (SameFile(o) && size == o.size && mtime == o.mtime);
     }
     bool operator!=(const FileStamp& o) const { return !(*this == o); }
 };
 
 inline FileStamp GetStamp(const fs::path& path) {
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return {};
+    WinHandle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    BY_HANDLE_FILE_INFORMATION data{};
+    if (!file || !GetFileInformationByHandle(file.get(), &data)) return {};
     FileStamp st;
     st.exists = true;
     st.size = ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
     st.mtime = ((ULONGLONG)data.ftLastWriteTime.dwHighDateTime << 32) | data.ftLastWriteTime.dwLowDateTime;
+    st.fileId = ((ULONGLONG)data.nFileIndexHigh << 32) | data.nFileIndexLow;
+    st.volume = data.dwVolumeSerialNumber;
     return st;
 }
 
-inline std::string ReadTailShared(const fs::path& path, size_t maxBytes = 512 * 1024, ULONGLONG minOffset = 0) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return {};
+inline ULONGLONG ViewStart(FileStamp& cleared, const FileStamp& current) {
+    if (!cleared.SameFile(current) || current.size < cleared.size) cleared = {};
+    return cleared.size;
+}
 
+inline std::string ReadTailShared(const fs::path& path, size_t maxBytes = 512 * 1024, ULONGLONG minOffset = 0) {
+    WinHandle file(CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!file || !maxBytes) return {};
+
+    auto h = file.get();
     LARGE_INTEGER sz{};
     std::string out;
     if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
-        if ((ULONGLONG)sz.QuadPart <= minOffset) {
-            CloseHandle(h);
-            return {};
-        }
+        if ((ULONGLONG)sz.QuadPart <= minOffset) return {};
         LONGLONG tailStart = sz.QuadPart > (LONGLONG)maxBytes ? (sz.QuadPart - (LONGLONG)maxBytes) : 0;
-        LONGLONG start = max<LONGLONG>((LONGLONG)minOffset, tailStart);
+        LONGLONG start = std::max<LONGLONG>((LONGLONG)minOffset, tailStart);
         bool trimmedTail = (start > (LONGLONG)minOffset);
+        // Inspect the preceding byte: a tail starting exactly after '\n' contains a complete first line.
+        if (trimmedTail) --start;
         if (start > 0) {
             LARGE_INTEGER pos{}; pos.QuadPart = start;
-            SetFilePointerEx(h, pos, nullptr, FILE_BEGIN);
+            if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) return {};
         }
         size_t toRead = (size_t)(sz.QuadPart - start);
         out.resize(toRead);
-        DWORD total = 0, got = 0;
-        while (total < toRead && ReadFile(h, out.data() + total, (DWORD)(toRead - total), &got, nullptr) && got > 0) {
+        size_t total = 0;
+        DWORD got = 0;
+        while (total < toRead && ::ReadFile(h, out.data() + total, (DWORD)std::min<size_t>(toRead - total, MAXDWORD), &got, nullptr) && got > 0) {
             total += got;
         }
         out.resize(total);
         // Drop partial first line only when we seeked past minOffset into the middle of a line
         if (trimmedTail) {
             auto nl = out.find('\n');
-            if (nl != std::string::npos) out.erase(0, nl + 1);
+            if (nl == std::string::npos) return {};
+            out.erase(0, nl + 1);
         }
     }
-    CloseHandle(h);
     return out;
 }
 
@@ -151,68 +166,76 @@ inline std::wstring FriendlyRule(const std::string& rawRule) {
     if (rawRule.empty()) return L"—";
     if (rawRule == "Match") return L"未命中（兜底）";
     auto slash = rawRule.find('/');
-    if (slash == std::string::npos) return Wide(rawRule);
+    if (slash == std::string::npos) return DisplayText(rawRule);
     std::string kind = rawRule.substr(0, slash);
     std::string val  = rawRule.substr(slash + 1);
-    if (kind == "DomainSuffix") return L"域名后缀: " + Wide(val);
-    if (kind == "DomainKeyword") return L"域名关键词: " + Wide(val);
-    if (kind == "Domain") return L"精确域名: " + Wide(val);
+    if (kind == "DomainSuffix") return L"域名后缀: " + DisplayText(val);
+    if (kind == "DomainKeyword") return L"域名关键词: " + DisplayText(val);
+    if (kind == "Domain") return L"精确域名: " + DisplayText(val);
     if (kind == "ProcessPathRegex" || kind == "ProcessPath") {
-        // Strip leading (?i)^ and trailing (?:\\|$) style regex framing for readability
+        // Decode both current [\\/] separators and legacy directory regexes.
         std::string clean = val;
         if (clean.rfind("(?i)^", 0) == 0) clean.erase(0, 5);
         else if (!clean.empty() && clean.front() == '^') clean.erase(0, 1);
         auto tail = clean.find("(?:");
         if (tail != std::string::npos) clean.erase(tail);
+        constexpr char separator[] = R"([\\/])";
+        constexpr size_t width = sizeof(separator) - 1;
+        if (clean.size() >= width + 2 && clean.compare(clean.size() - width - 2, width + 2, R"([\\/].*)") == 0)
+            clean.resize(clean.size() - width - 2);
         std::string unesc;
         const std::string meta = "\\.()[]{}+*?^$|";
         for (size_t i = 0; i < clean.size(); ++i) {
-            if (clean[i] == '\\' && i + 1 < clean.size() && meta.find(clean[i + 1]) != std::string::npos) {
+            if (clean.compare(i, width, separator) == 0) {
+                unesc.push_back('\\');
+                i += width - 1;
+            } else if (clean[i] == '\\' && i + 1 < clean.size() && meta.find(clean[i + 1]) != std::string::npos) {
                 unesc.push_back(clean[i + 1]);
                 ++i;
             } else {
                 unesc.push_back(clean[i]);
             }
         }
-        return L"程序目录: " + Wide(unesc);
+        return L"程序目录: " + DisplayText(unesc);
     }
-    if (kind == "IPCIDR" || kind == "IPCIDR6") return L"IP/网段: " + Wide(val);
-    if (kind == "DST-PORT" || kind == "DstPort") return L"目标端口: " + Wide(val);
-    if (kind == "AND") return L"组合规则: " + Wide(val);
-    return Wide(rawRule);
+    if (kind == "IPCIDR" || kind == "IPCIDR6") return L"IP/网段: " + DisplayText(val);
+    if (kind == "DST-PORT" || kind == "DstPort") return L"目标端口: " + DisplayText(val);
+    if (kind == "AND") return L"组合规则: " + DisplayText(val);
+    return DisplayText(rawRule);
 }
 
-inline std::wstring FormatOutbound(const std::string& rawOut, const Settings& settings, Kind& outKind) {
+inline std::wstring FormatOutbound(const std::string& rawOut, const NodeCatalog& catalog, Kind& outKind) {
     if (rawOut == "DIRECT") { outKind = Kind::Direct; return L"直连"; }
     if (rawOut == "REJECT" || rawOut == "REJECT-DROP") { outKind = Kind::Block; return L"拦截"; }
     outKind = Kind::Proxy;
     // Mihomo logs proxy chain like "FolderProxy-Only[nodeKey]" or "Policy-1[nodeKey]"
     auto lb = rawOut.find('[');
     auto rb = rawOut.rfind(']');
-    if (lb != std::string::npos && rb != std::string::npos && rb > lb + 1) {
+    if (lb != std::string::npos && lb > 0 && rb == rawOut.size() - 1 && rb > lb + 1) {
         std::string inner = rawOut.substr(lb + 1, rb - lb - 1);
-        std::wstring label = NodeLabel(settings, inner);
+        std::wstring label = catalog.Label(inner);
         if (!label.empty()) return L"代理 · " + label;
     }
-    std::wstring label = NodeLabel(settings, rawOut);
-    return L"代理 · " + (label.empty() ? Wide(rawOut) : label);
+    std::wstring label = catalog.Label(rawOut);
+    return L"代理 · " + (label.empty() ? DisplayText(rawOut) : label);
 }
 
-inline Entry ParseCoreLine(const std::string& rawLine, const Settings& settings) {
+inline Entry ParseCoreLine(const std::string& rawLine, const NodeCatalog& catalog) {
     Entry e;
-    e.raw = Wide(rawLine);
+    e.raw = DisplayText(rawLine);
 
     std::string ts = ExtractQuotedValue(rawLine, "time");
     std::string level = ExtractTokenValue(rawLine, "level");
+    if (!level.empty() && level.front() == '"') level = ExtractQuotedValue(rawLine, "level");
     std::string msg = ExtractQuotedValue(rawLine, "msg");
     if (msg.empty()) msg = rawLine;
 
-    e.fullTime = Wide(ts);
+    e.fullTime = DisplayText(ts);
     auto tPos = ts.find('T');
     if (tPos != std::string::npos && tPos + 9 <= ts.size()) {
-        e.time = Wide(ts.substr(tPos + 1, 8));
+        e.time = DisplayText(ts.substr(tPos + 1, 8));
     } else if (ts.size() >= 8) {
-        e.time = Wide(ts.substr(0, 8));
+        e.time = DisplayText(ts.substr(0, 8));
     } else {
         e.time = L"—";
     }
@@ -236,27 +259,27 @@ inline Entry ParseCoreLine(const std::string& rawLine, const Settings& settings)
     auto arrow = body.find(" --> ");
     if (!proto.empty() && arrow != std::string::npos) {
         e.isConnection = true;
-        e.proto = Wide(proto);
+        e.proto = DisplayText(proto);
         std::string afterArrow = body.substr(arrow + 5);
 
         // Case 1: "<src> --> <dst> match <rule> using <outbound>"
         auto matchPos = afterArrow.find(" match ");
         auto usingPos = afterArrow.find(" using ");
         if (matchPos != std::string::npos && usingPos != std::string::npos && usingPos > matchPos) {
-            e.target = Wide(afterArrow.substr(0, matchPos));
+            e.target = DisplayText(afterArrow.substr(0, matchPos));
             std::string rawRule = afterArrow.substr(matchPos + 7, usingPos - (matchPos + 7));
             std::string rawOut  = afterArrow.substr(usingPos + 7);
             e.rule = FriendlyRule(rawRule);
-            e.outbound = FormatOutbound(rawOut, settings, e.kind);
+            e.outbound = FormatOutbound(rawOut, catalog, e.kind);
             if (isErr) e.kind = Kind::Error;
-            else if (isWarn && e.kind == Kind::System) e.kind = Kind::Warn;
+            else if (isWarn) e.kind = Kind::Warn;
         }
         // Case 2: "dial <group> (match <rule>) <src> --> <dst> error: <err>"
         else {
             auto errPos = afterArrow.find(" error: ");
             std::string dst = (errPos != std::string::npos) ? afterArrow.substr(0, errPos) : afterArrow;
             std::string errMsg = (errPos != std::string::npos) ? afterArrow.substr(errPos + 8) : "";
-            e.target = Wide(dst);
+            e.target = DisplayText(dst);
 
             std::string beforeArrow = body.substr(0, arrow);
             std::string groupName;
@@ -266,17 +289,22 @@ inline Entry ParseCoreLine(const std::string& rawLine, const Settings& settings)
             }
             auto mOpen = beforeArrow.find("(match ");
             if (mOpen != std::string::npos) {
-                auto mClose = beforeArrow.find(')', mOpen + 7);
-                if (mClose != std::string::npos) {
+                auto mClose = beforeArrow.find(") ", mOpen + 7);
+                if (mClose == std::string::npos) mClose = beforeArrow.rfind(')');
+                if (mClose != std::string::npos && mClose >= mOpen + 7) {
                     e.rule = FriendlyRule(beforeArrow.substr(mOpen + 7, mClose - (mOpen + 7)));
                 }
             }
             if (e.rule.empty()) e.rule = L"—";
             e.kind = isErr ? Kind::Error : Kind::Warn;
-            std::wstring prefix = groupName.empty() ? L"连接失败" : (L"失败 · " + Wide(groupName));
+            std::wstring prefix = groupName.empty() ? L"连接失败" : (L"失败 · " + DisplayText(groupName));
             if (!errMsg.empty()) {
-                if (errMsg.size() > 72) errMsg = errMsg.substr(0, 72) + "...";
-                e.outbound = prefix + L": " + Wide(errMsg);
+                auto detail = DisplayText(errMsg);
+                if (detail.size() > 72) {
+                    detail.resize(IS_HIGH_SURROGATE(detail[71]) ? 71 : 72);
+                    detail += L"…";
+                }
+                e.outbound = prefix + L": " + detail;
             } else {
                 e.outbound = prefix;
             }
@@ -287,7 +315,7 @@ inline Entry ParseCoreLine(const std::string& rawLine, const Settings& settings)
         e.proto = isErr ? L"错误" : isWarn ? L"警告" : L"内核";
         e.target = L"—";
         e.rule = L"系统消息";
-        e.outbound = Wide(msg);
+        e.outbound = DisplayText(msg);
     }
 
     e.searchKey = ToLowerW(e.time + L" " + e.proto + L" " + e.target + L" " + e.rule + L" " + e.outbound + L" " + e.raw);
@@ -296,7 +324,7 @@ inline Entry ParseCoreLine(const std::string& rawLine, const Settings& settings)
 
 inline Entry ParseServiceLine(const std::string& rawLine) {
     Entry e;
-    e.raw = Wide(rawLine);
+    e.raw = DisplayText(rawLine);
     e.isConnection = false;
     e.proto = L"服务";
     e.target = L"FolderProxy";
@@ -308,20 +336,21 @@ inline Entry ParseServiceLine(const std::string& rawLine) {
     if (sp1 != std::string::npos && sp2 != std::string::npos) {
         std::string datePart = rawLine.substr(0, sp1);
         std::string timePart = rawLine.substr(sp1 + 1, sp2 - sp1 - 1);
-        e.fullTime = Wide(datePart + " " + timePart);
+        e.fullTime = DisplayText(datePart + " " + timePart);
         // Zero-pad H:M:S to HH:MM:SS
         int hh = 0, mm = 0, ss = 0;
-        if (sscanf_s(timePart.c_str(), "%d:%d:%d", &hh, &mm, &ss) == 3) {
+        if (sscanf_s(timePart.c_str(), "%2d:%2d:%2d", &hh, &mm, &ss) == 3
+            && hh >= 0 && hh < 24 && mm >= 0 && mm < 60 && ss >= 0 && ss < 60) {
             wchar_t buf[16]{};
             swprintf_s(buf, L"%02d:%02d:%02d", hh, mm, ss);
             e.time = buf;
         } else {
-            e.time = Wide(timePart);
+            e.time = DisplayText(timePart);
         }
-        e.outbound = Wide(rawLine.substr(sp2 + 1));
+        e.outbound = DisplayText(rawLine.substr(sp2 + 1));
     } else {
         e.time = L"—";
-        e.outbound = Wide(rawLine);
+        e.outbound = DisplayText(rawLine);
     }
 
     std::wstring low = ToLowerW(e.outbound);
@@ -339,26 +368,19 @@ inline Entry ParseServiceLine(const std::string& rawLine) {
     return e;
 }
 
-inline std::vector<Entry> LoadEntries(const fs::path& path, bool isServiceLog, const Settings& settings, size_t maxEntries = 800, ULONGLONG minOffset = 0) {
+inline std::vector<Entry> LoadEntries(const fs::path& path, bool isServiceLog, const NodeCatalog& catalog, size_t maxEntries = 800, ULONGLONG minOffset = 0) {
     std::string text = ReadTailShared(path, 512 * 1024, minOffset);
-    std::vector<std::string> lines;
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t nl = text.find('\n', pos);
-        std::string line = (nl == std::string::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-        if (!line.empty()) lines.push_back(std::move(line));
-        if (nl == std::string::npos) break;
-        pos = nl + 1;
-    }
-
     std::vector<Entry> out;
-    size_t count = min(lines.size(), maxEntries);
-    out.reserve(count);
-    // Reverse order: newest entry first
-    for (size_t i = 0; i < count; ++i) {
-        const auto& line = lines[lines.size() - 1 - i];
-        out.push_back(isServiceLog ? ParseServiceLine(line) : ParseCoreLine(line, settings));
+    out.reserve(std::min(maxEntries, text.size() / 80 + 1));
+    // Read newest first and stop without splitting or allocating discarded lines.
+    size_t end = text.size();
+    while (end && out.size() < maxEntries) {
+        if (text[end - 1] == '\n' || text[end - 1] == '\r') { --end; continue; }
+        size_t nl = text.rfind('\n', end - 1);
+        size_t start = nl == std::string::npos ? 0 : nl + 1;
+        auto line = text.substr(start, end - start);
+        out.push_back(isServiceLog ? ParseServiceLine(line) : ParseCoreLine(line, catalog));
+        end = start;
     }
     return out;
 }

@@ -26,9 +26,14 @@ using std::max;
 
 namespace ui {
 
-// Fluent Light Palette
-inline constexpr COLORREF kCanvas        = RGB(243, 246, 250);
-inline constexpr COLORREF kSidebar       = RGB(248, 250, 252);
+// Ink navigation rail, cool neutral workspace, blue actions and teal metrics.
+inline constexpr COLORREF kCanvas        = RGB(242, 245, 250);
+inline constexpr COLORREF kSidebar       = RGB(20, 31, 53);
+inline constexpr COLORREF kNavMuted      = RGB(162, 184, 211);
+inline constexpr COLORREF kNavActive     = RGB(104, 227, 209);
+inline constexpr COLORREF kTeal          = RGB(9, 125, 113);
+inline constexpr COLORREF kAmber         = RGB(175, 91, 10);
+inline constexpr COLORREF kRed           = RGB(192, 49, 68);
 inline constexpr COLORREF kCard          = RGB(255, 255, 255);
 inline constexpr COLORREF kBorder        = RGB(226, 232, 240);
 inline constexpr COLORREF kInputBorder   = RGB(203, 213, 225);
@@ -63,9 +68,10 @@ struct FontSet {
     HFONT badge{};
     HFONT nav{};
     HFONT navActive{};
+    HFONT metric{};
 
     void Destroy() {
-        for (HFONT* f : {&body, &title, &pageTitle, &subtitle, &section, &label, &button, &badge, &nav, &navActive}) {
+        for (HFONT* f : {&body, &title, &pageTitle, &subtitle, &section, &label, &button, &badge, &nav, &navActive, &metric}) {
             if (*f) { DeleteObject(*f); *f = nullptr; }
         }
     }
@@ -85,6 +91,8 @@ struct FontSet {
         badge     = mk(8,  FW_SEMIBOLD);
         nav       = mk(10, FW_NORMAL);
         navActive = mk(10, FW_SEMIBOLD);
+        metric    = CreateFontW(-MulDiv(19, dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     }
 };
 
@@ -201,7 +209,7 @@ inline void DrawCard(Gdiplus::Graphics& g, const RECT& r, int dpi) {
     float y = (float)r.top;
     float w = (float)(r.right - r.left);
     float h = (float)(r.bottom - r.top);
-    float rad = (float)Scale(11, dpi);
+    float rad = (float)Scale(13, dpi);
 
     Gdiplus::GraphicsPath shadow;
     AddRoundedRect(shadow, x, y + (float)Scale(2, dpi), w, h, rad);
@@ -261,7 +269,7 @@ inline void DrawTextAt(HDC dc, HFONT font, COLORREF color, int x, int y, const s
     SetTextColor(dc, color);
     if (maxW > 0) {
         RECT r{x, y, x + maxW, y + Scale(32, dpi)};
-        DrawTextW(dc, text.c_str(), (int)text.size(), &r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(dc, text.c_str(), (int)text.size(), &r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     } else {
         TextOutW(dc, x, y, text.c_str(), (int)text.size());
     }
@@ -322,12 +330,120 @@ inline int MeasureSingleLineHeight(HWND hwnd, HFONT font) {
     return tm.tmHeight;
 }
 
+inline LRESULT CALLBACK ListHeaderStyle(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(lv, ListHeaderStyle, id);
+    if (msg == WM_NOTIFY && lp) {
+        auto* nm = reinterpret_cast<NMHDR*>(lp);
+        if (nm->code == NM_CUSTOMDRAW && nm->hwndFrom == ListView_GetHeader(lv)) {
+            auto& cd = *reinterpret_cast<NMCUSTOMDRAW*>(lp);
+            if (cd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                wchar_t caption[128]{};
+                HDITEMW item{}; item.mask = HDI_TEXT | HDI_FORMAT;
+                item.pszText = caption; item.cchTextMax = (int)std::size(caption);
+                if (!Header_GetItem(nm->hwndFrom, cd.dwItemSpec, &item)) return CDRF_DODEFAULT;
+                auto rc = cd.rc;
+                auto fill = (cd.uItemState & CDIS_HOT) ? kAccentSoft : RGB(243, 247, 252);
+                auto oldColor = SetDCBrushColor(cd.hdc, fill);
+                FillRect(cd.hdc, &rc, (HBRUSH)GetStockObject(DC_BRUSH));
+                auto pad = Scale(7, (int)GetDpiForWindow(lv));
+                InflateRect(&rc, -pad, 0);
+                auto old = SelectObject(cd.hdc, (HFONT)SendMessageW(lv, WM_GETFONT, 0, 0));
+                auto fg = SetTextColor(cd.hdc, kTextLabel);
+                int mode = SetBkMode(cd.hdc, TRANSPARENT);
+                DrawTextW(cd.hdc, caption, -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS
+                          | (item.fmt & HDF_CENTER ? DT_CENTER : item.fmt & HDF_RIGHT ? DT_RIGHT : DT_LEFT));
+                SetBkMode(cd.hdc, mode);
+                SetTextColor(cd.hdc, fg);
+                SelectObject(cd.hdc, old);
+                SetDCBrushColor(cd.hdc, oldColor);
+                return CDRF_SKIPDEFAULT;
+            }
+        }
+    }
+    return DefSubclassProc(lv, msg, wp, lp);
+}
 inline void SetListViewRowHeight(HWND lv, int rowHeightPx) {
+    SetWindowSubclass(lv, ListHeaderStyle, 4, 0);
     HIMAGELIST img = ImageList_Create(1, max(18, rowHeightPx), ILC_COLOR32, 1, 1);
     if (img) {
         HIMAGELIST old = ListView_SetImageList(lv, img, LVSIL_SMALL);
         if (old) ImageList_Destroy(old);
     }
+}
+
+// Leave the native popup, keyboard navigation and accessibility provider in
+// place. Only paint the closed face of a drop-down list on the white cards.
+inline void PaintCombo(HWND hwnd, HDC target, int dpi) {
+    RECT r{}; GetClientRect(hwnd, &r);
+    if (r.right < 1 || r.bottom < 1) return;
+    HDC mem = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateCompatibleBitmap(target, r.right, r.bottom);
+    if (!mem || !bmp) {
+        if (mem) DeleteDC(mem);
+        if (bmp) DeleteObject(bmp);
+        return;
+    }
+    auto old = SelectObject(mem, bmp);
+    FillRect(mem, &r, (HBRUSH)GetStockObject(WHITE_BRUSH));
+    bool enabled = IsWindowEnabled(hwnd) != FALSE;
+    bool focused = GetFocus() == hwnd;
+    {
+        Gdiplus::Graphics g(mem);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        DrawInputFrame(g, r, hwnd, dpi);
+        float x = (float)(r.right - Scale(16, dpi)), y = (float)r.bottom / 2.f;
+        float d = (float)Scale(4, dpi);
+        Gdiplus::Pen chevron(ToGdip(focused ? kAccent : enabled ? kTextLabel : kTextMuted), 1.6f * (float)dpi / 96.f);
+        chevron.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+        g.DrawLine(&chevron, x - d, y - d / 2, x, y + d / 2);
+        g.DrawLine(&chevron, x, y + d / 2, x + d, y - d / 2);
+    }
+    auto length = GetWindowTextLengthW(hwnd);
+    std::wstring text(length + 1, L'\0');
+    text.resize(GetWindowTextW(hwnd, text.data(), length + 1));
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, enabled && !text.empty() ? kTextPrimary : kTextMuted);
+    if (text.empty()) text = L"请选择";
+    auto font = SelectObject(mem, (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0));
+    RECT label{Scale(11, dpi), 0, r.right - Scale(30, dpi), r.bottom};
+    DrawTextW(mem, text.c_str(), (int)text.size(), &label, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(mem, font);
+    BitBlt(target, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+inline LRESULT CALLBACK ComboProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR dpi) {
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        PaintCombo(hwnd, dc, (int)dpi);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_PRINT:
+    case WM_PRINTCLIENT:
+        PaintCombo(hwnd, (HDC)wp, (int)dpi);
+        return 0;
+    case WM_ENABLE: case WM_SETFOCUS: case WM_KILLFOCUS: case WM_KEYDOWN: case WM_CHAR:
+    case WM_MOUSEWHEEL: case WM_LBUTTONUP: case WM_COMMAND: case CB_SETCURSEL: case CB_RESETCONTENT: {
+        auto result = DefSubclassProc(hwnd, msg, wp, lp);
+        if (IsWindow(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+        return result;
+    }
+    case WM_NCDESTROY: RemoveWindowSubclass(hwnd, ComboProc, id); break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+inline void StyleCombo(HWND combo, int dpi) {
+    SendMessageW(combo, CB_SETITEMHEIGHT, 0, Scale(25, dpi));
+    SendMessageW(combo, CB_SETITEMHEIGHT, (WPARAM)-1, Scale(26, dpi));
+    SetWindowSubclass(combo, ComboProc, 3, dpi);
+    InvalidateRect(combo, nullptr, FALSE);
 }
 
 inline std::unordered_map<HWND, BtnMeta>& ButtonRegistry() {
@@ -478,10 +594,10 @@ inline void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
 
     SetBkMode(mem, TRANSPARENT);
     SetTextColor(mem, text);
-    HGDIOBJ oldFont = SelectObject(mem, meta.font);
+    HGDIOBJ oldFont = meta.font ? SelectObject(mem, meta.font) : nullptr;
     if (pressed) OffsetRect(&local, 0, 1);
     DrawTextW(mem, caption.c_str(), (int)caption.size(), &local, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(mem, oldFont);
+    if (oldFont) SelectObject(mem, oldFont);
 
     BitBlt(dis->hDC, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
@@ -584,9 +700,9 @@ inline void PaintFluentToggle(HWND hwnd, HDC hdc) {
     RECT tr{0, 0, trackX - Scale(8, meta.dpi), h};
     SetBkMode(mem, TRANSPARENT);
     SetTextColor(mem, disabled ? RGB(148, 163, 184) : (checked ? kAccentDark : kTextMuted));
-    HGDIOBJ oldF = SelectObject(mem, meta.font);
+    HGDIOBJ oldF = meta.font ? SelectObject(mem, meta.font) : nullptr;
     DrawTextW(mem, stateLabel, (int)wcslen(stateLabel), &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(mem, oldF);
+    if (oldF) SelectObject(mem, oldF);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
@@ -598,6 +714,9 @@ inline LRESULT CALLBACK ToggleSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     auto& reg = ToggleRegistry();
     auto it = reg.find(hwnd);
     switch (msg) {
+    case WM_PRINTCLIENT:
+        PaintFluentToggle(hwnd, (HDC)wp);
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {

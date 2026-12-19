@@ -12,12 +12,16 @@ static GUID Key(unsigned n) { auto k = provider; k.Data1 += 10 + n; return k; }
 struct Engine {
     HANDLE h{};
     Engine() { Check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, nullptr, &h), "Open WFP (administrator required)"); }
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
     ~Engine() { if (h) FwpmEngineClose0(h); }
     operator HANDLE() const { return h; }
 };
 struct Transaction {
     HANDLE h; bool done{};
     Transaction(HANDLE e) : h(e) { Check(FwpmTransactionBegin0(h, 0), "Begin WFP transaction"); }
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
     ~Transaction() { if (!done) FwpmTransactionAbort0(h); }
     void Commit() { Check(FwpmTransactionCommit0(h), "Commit WFP transaction"); done = true; }
 };
@@ -78,8 +82,10 @@ static void AddCorePermit(HANDLE e, unsigned index, bool v6, FWP_BYTE_BLOB* app)
     Check(FwpmFilterAdd0(e, &f, nullptr, nullptr), "Add core egress exception");
 }
 static void AddDhcp(HANDLE e, unsigned index, bool v6) {
-    wchar_t win[MAX_PATH]{}; GetWindowsDirectoryW(win, MAX_PATH);
-    auto svc = fs::path(win) / L"System32" / L"svchost.exe";
+    wchar_t system[MAX_PATH]{};
+    auto length = GetSystemDirectoryW(system, MAX_PATH);
+    if (!length || length >= MAX_PATH) throw std::runtime_error("Cannot locate Windows system directory");
+    auto svc = fs::path(system) / L"svchost.exe";
     FWP_BYTE_BLOB* app{}; Check(FwpmGetAppIdFromFileName0(svc.c_str(), &app), "DHCP application ID");
     FWPM_FILTER0 f{}; f.filterKey = Key(index); f.providerKey = &provider; f.subLayerKey = sublayer;
     f.displayData.name = const_cast<wchar_t*>(L"FolderProxy: DHCP only, system service");
@@ -126,7 +132,11 @@ bool GuardPresent() {
         auto r = FwpmFilterGetByKey0(e, &key, &f);
         if (r == FWP_E_FILTER_NOT_FOUND) return false;
         Check(r, "Query guard");
-        bool enabled = (f->flags & FWPM_FILTER_FLAG_DISABLED) == 0;
+        const auto& layer = (i % 2) ? FWPM_LAYER_ALE_AUTH_CONNECT_V6 : FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+        bool enabled = (f->flags & FWPM_FILTER_FLAG_DISABLED) == 0 && (f->flags & FWPM_FILTER_FLAG_PERSISTENT)
+            && f->providerKey && IsEqualGUID(*f->providerKey, provider) && IsEqualGUID(f->subLayerKey, sublayer)
+            && IsEqualGUID(f->layerKey, layer)
+            && f->action.type == static_cast<FWP_ACTION_TYPE>(i < 2 ? FWP_ACTION_BLOCK : FWP_ACTION_PERMIT);
         FwpmFreeMemory0((void**)&f);
         if (!enabled) return false;
     }
@@ -148,7 +158,8 @@ std::string GuardReport() {
             out << "flags=" << f->flags << " action=" << f->action.type << " conditions=" << f->numFilterConditions;
             for(UINT32 j=0;j<f->numFilterConditions;++j) {
                 auto& c=f->filterCondition[j];
-                if(IsEqualGUID(c.fieldKey,FWPM_CONDITION_IP_NEXTHOP_INTERFACE))
+                if(IsEqualGUID(c.fieldKey,FWPM_CONDITION_IP_NEXTHOP_INTERFACE)
+                    && c.conditionValue.type == FWP_UINT64 && c.conditionValue.uint64)
                     out << " authorizedTunLuid=" << *c.conditionValue.uint64;
             }
             out << '\n'; FwpmFreeMemory0((void**)&f);

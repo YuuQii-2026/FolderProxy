@@ -1,84 +1,96 @@
 #include "common.h"
 #include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <set>
 #include <regex>
 #include <sstream>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <memory>
+#include <numeric>
+#include <unordered_set>
 
-static std::string DnsEndpoint(const SOCKADDR* address) {
+static std::string DnsEndpoint(const SOCKADDR* address, ULONG ipv6Index = 0) {
     char text[INET6_ADDRSTRLEN]{};
     if (address->sa_family == AF_INET) {
         const auto* a = reinterpret_cast<const SOCKADDR_IN*>(address);
         auto value = ntohl(a->sin_addr.s_addr);
-        if (!value || (value >> 24) == 127 || (value >> 24) >= 224
+        if (!(value >> 24) || (value >> 24) == 127 || (value >> 24) >= 224
             || (value & 0xffff0000) == 0xa9fe0000 || (value & 0xfffe0000) == 0xc6120000) return {};
         if (!InetNtopA(AF_INET, const_cast<IN_ADDR*>(&a->sin_addr), text, sizeof(text))) return {};
         return std::string("udp://") + text + ":53";
     }
     if (address->sa_family == AF_INET6) {
         const auto* a = reinterpret_cast<const SOCKADDR_IN6*>(address);
+        ULONG scope = a->sin6_scope_id;
+        if (!scope && IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr)) scope = ipv6Index;
         if (IN6_IS_ADDR_UNSPECIFIED(&a->sin6_addr) || IN6_IS_ADDR_LOOPBACK(&a->sin6_addr)
+            || IN6_IS_ADDR_V4MAPPED(&a->sin6_addr) || (IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr) && !scope)
             || IN6_IS_ADDR_MULTICAST(&a->sin6_addr) || IN6_IS_ADDR_SITELOCAL(&a->sin6_addr)) return {};
         if (!InetNtopA(AF_INET6, const_cast<IN6_ADDR*>(&a->sin6_addr), text, sizeof(text))) return {};
-        std::string zone = a->sin6_scope_id ? "%25" + std::to_string(a->sin6_scope_id) : "";
+        std::string zone = scope ? "%25" + std::to_string(scope) : "";
         return std::string("udp://[") + text + zone + "]:53";
     }
     return {};
 }
 struct DnsAdapter {
     UINT64 metric;
-    std::vector<std::string> servers;
-    std::string interfaceName;
+    Egress egress;
 };
-static std::vector<std::string> BestAdapterDns(std::vector<DnsAdapter> adapters, std::string* interfaceName = nullptr) {
-    std::stable_sort(adapters.begin(), adapters.end(), [](const auto& a, const auto& b) { return a.metric < b.metric; });
-    for (const auto& adapter : adapters) if (!adapter.servers.empty()) {
-        if (interfaceName) *interfaceName = adapter.interfaceName;
-        return adapter.servers;
+static Egress BestAdapterDns(const std::vector<DnsAdapter>& adapters) {
+    const DnsAdapter* best = nullptr;
+    for (const auto& adapter : adapters) {
+        if (!adapter.egress.servers.empty() && (!best || adapter.metric < best->metric)) best = &adapter;
     }
+    if (best) return best->egress;
     throw std::runtime_error("没有找到联网网卡的 DNS；请先连接网络后重试，不会自动使用公共 DNS");
 }
-static std::vector<std::string> DirectDnsServers(std::string* interfaceName = nullptr) {
+static std::vector<unsigned char> AdapterData(ULONG family) {
     ULONG size = 16384, result = ERROR_BUFFER_OVERFLOW;
     std::vector<unsigned char> buffer;
     for (int attempt = 0; attempt < 3 && result == ERROR_BUFFER_OVERFLOW; ++attempt) {
         buffer.resize(size);
-        result = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+        result = GetAdaptersAddresses(family, GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
             nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
     }
-    Check(result, "Read network adapter DNS");
+    Check(result, "Read network adapters");
+    return buffer;
+}
+Egress PhysicalEgress() {
+    auto buffer = AdapterData(AF_UNSPEC);
     MIB_IPFORWARD_TABLE2* table{};
     Check(GetIpForwardTable2(AF_UNSPEC, &table), "Read default network routes");
     std::unique_ptr<MIB_IPFORWARD_TABLE2, decltype(&FreeMibTable)> routes(table, FreeMibTable);
+    std::unordered_multimap<UINT64, const MIB_IPFORWARD_ROW2*> defaults;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const auto& route = table->Table[i];
+        if (!route.DestinationPrefix.PrefixLength && route.ValidLifetime)
+            defaults.emplace(route.InterfaceLuid.Value, &route);
+    }
     std::vector<DnsAdapter> candidates;
     for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); a; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL
             || !a->FriendlyName || !a->FriendlyName[0] || _wcsicmp(a->FriendlyName, TunName) == 0) continue;
         UINT64 best = UINT64_MAX;
-        for (ULONG i = 0; i < table->NumEntries; ++i) {
-            const auto& route = table->Table[i];
-            if (route.DestinationPrefix.PrefixLength != 0 || route.InterfaceLuid.Value != a->Luid.Value) continue;
+        auto range = defaults.equal_range(a->Luid.Value);
+        for (auto it = range.first; it != range.second; ++it) {
+            const auto& route = *it->second;
             auto metric = route.DestinationPrefix.Prefix.si_family == AF_INET ? a->Ipv4Metric : a->Ipv6Metric;
             best = std::min(best, UINT64(route.Metric) + metric);
         }
         if (best == UINT64_MAX) continue;
-        DnsAdapter candidate{best, {}, Utf8(a->FriendlyName)};
+        DnsAdapter candidate{best, {Utf8(a->FriendlyName), {}, a->Luid.Value}};
+        auto& servers = candidate.egress.servers;
         for (auto* dns = a->FirstDnsServerAddress; dns; dns = dns->Next) {
             if (!dns->Address.lpSockaddr) continue;
-            auto endpoint = DnsEndpoint(dns->Address.lpSockaddr);
-            if (!endpoint.empty() && std::find(candidate.servers.begin(), candidate.servers.end(), endpoint) == candidate.servers.end())
-                candidate.servers.push_back(std::move(endpoint));
+            auto endpoint = DnsEndpoint(dns->Address.lpSockaddr, a->Ipv6IfIndex);
+            if (!endpoint.empty() && std::find(servers.begin(), servers.end(), endpoint) == servers.end())
+                servers.push_back(std::move(endpoint));
         }
         candidates.push_back(std::move(candidate));
     }
-    return BestAdapterDns(std::move(candidates), interfaceName);
-}
-std::string PhysicalEgressInterface() {
-    std::string name;
-    DirectDnsServers(&name);
-    return name;
+    return BestAdapterDns(candidates);
 }
 static bool HasPhysicalIpv6DefaultRoute(const std::set<UINT64>& physicalAdapters,
                                         const std::vector<UINT64>& defaultRoutes) {
@@ -87,19 +99,14 @@ static bool HasPhysicalIpv6DefaultRoute(const std::set<UINT64>& physicalAdapters
     return false;
 }
 bool PhysicalIpv6Available() {
-    ULONG size = 16384, result = ERROR_BUFFER_OVERFLOW;
-    std::vector<unsigned char> buffer;
-    for (int attempt = 0; attempt < 3 && result == ERROR_BUFFER_OVERFLOW; ++attempt) {
-        buffer.resize(size);
-        result = GetAdaptersAddresses(AF_INET6, GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
-            nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
-    }
-    Check(result, "Read IPv6 network adapters");
+    auto buffer = AdapterData(AF_INET6);
     std::set<UINT64> physicalAdapters;
     for (auto* adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); adapter; adapter = adapter->Next) {
         if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK
             || adapter->IfType == IF_TYPE_TUNNEL || (adapter->FriendlyName && _wcsicmp(adapter->FriendlyName, TunName) == 0)) continue;
-        physicalAdapters.insert(adapter->Luid.Value);
+        MIB_IF_ROW2 row{}; row.InterfaceLuid = adapter->Luid;
+        if (GetIfEntry2(&row) == NO_ERROR && row.InterfaceAndOperStatusFlags.HardwareInterface)
+            physicalAdapters.insert(adapter->Luid.Value);
     }
     MIB_IPFORWARD_TABLE2* table{};
     Check(GetIpForwardTable2(AF_INET6, &table), "Read IPv6 default routes");
@@ -107,7 +114,7 @@ bool PhysicalIpv6Available() {
     std::vector<UINT64> defaults;
     for (ULONG i = 0; i < table->NumEntries; ++i) {
         const auto& route = table->Table[i];
-        if (route.DestinationPrefix.Prefix.si_family == AF_INET6 && route.DestinationPrefix.PrefixLength == 0)
+        if (route.DestinationPrefix.Prefix.si_family == AF_INET6 && !route.DestinationPrefix.PrefixLength && route.ValidLifetime)
             defaults.push_back(route.InterfaceLuid.Value);
     }
     return HasPhysicalIpv6DefaultRoute(physicalAdapters, defaults);
@@ -131,35 +138,82 @@ LanLink ParseLanLink(const std::string& text) {
         throw std::runtime_error("请填写两个不同的单播 IPv4 地址，中间用空格分隔。清空可关闭专网直连。");
     return link;
 }
+static void CheckMapping(const YAML::Node& node, const char* label) {
+    if (!node.IsMap()) throw std::runtime_error(std::string(label) + " must be a mapping");
+    std::unordered_set<std::string> fields;
+    for (const auto& entry : node) {
+        if (!entry.first.IsScalar() || entry.first.Scalar() == "<<" || !fields.insert(entry.first.Scalar()).second)
+            throw std::runtime_error(std::string(label) + " has duplicate, merged or invalid fields");
+    }
+}
+// yaml-cpp's as<T>(fallback) also applies to conversion errors. A malformed
+// action must never silently turn into DIRECT; only a missing key gets a default.
+static std::string Setting(const YAML::Node& node, const char* key, std::string fallback = {}) {
+    auto field = node[key];
+    if (!field) return fallback;
+    if (!field.IsScalar() || field.Scalar().find('\0') != std::string::npos)
+        throw std::runtime_error(std::string("Invalid scalar setting: ") + key);
+    return field.Scalar();
+}
+static void CheckAction(const std::string& action) {
+    if (action != "direct" && action != "proxy" && action != "block")
+        throw std::runtime_error("Action must be direct, proxy or block");
+}
+static sub::Value SourceNumber(const YAML::Node& item, const char* key) {
+    if (!item[key]) return {};
+    auto text = Setting(item, key);
+    uint64_t value{};
+    auto read = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (read.ec != std::errc{} || read.ptr != text.data() + text.size())
+        throw std::runtime_error(std::string("Invalid subscription field: ") + key);
+    return value;
+}
+static void CheckInterval(const Settings::Source& source) {
+    if (!sub::ValidInterval(source.refreshMinutes) || (source.refreshMinutes && source.kind != "https"))
+        throw std::runtime_error("仅 HTTPS 订阅可自动更新，间隔为 5 至 43200 分钟，0 表示关闭");
+}
 Settings ParseSettings(const YAML::Node& n) {
     Settings s;
-    if (!n.IsMap()) throw std::runtime_error("Settings must be a mapping");
-    if (n["lan-link"]) s.lan = ParseLanLink(n["lan-link"].as<std::string>());
-    s.subscription = n["subscription"].as<std::string>("");
-    s.selected = n["selected"].as<std::string>("");
-    s.defaultAction = n["default-action"].as<std::string>("direct");
-    if (s.defaultAction != "direct" && s.defaultAction != "proxy" && s.defaultAction != "block")
-        throw std::runtime_error("default-action must be direct, proxy or block");
-    s.connectionLogging = n["connection-logging"].as<bool>(false);
-    s.ipv6Enabled = n["ipv6-enabled"].as<bool>(false);
+    CheckMapping(n, "Settings");
+    s.lan = ParseLanLink(Setting(n, "lan-link"));
+    s.subscription = Setting(n, "subscription");
+    s.selected = Setting(n, "selected");
+    s.defaultAction = Setting(n, "default-action", "direct");
+    CheckAction(s.defaultAction);
+    if (n["connection-logging"]) s.connectionLogging = n["connection-logging"].as<bool>();
+    if (n["ipv6-enabled"]) s.ipv6Enabled = n["ipv6-enabled"].as<bool>();
     if (n["fake-ip-exclusions"])
         s.fakeIpExclusions = NormalizeFakeIpExclusions(n["fake-ip-exclusions"].as<std::vector<std::string>>());
     if (n["sources"]) {
-        if (!n["sources"].IsSequence()) throw std::runtime_error("sources must be a sequence");
+        if (!n["sources"].IsSequence() || n["sources"].size() > 64)
+            throw std::runtime_error("sources must be a sequence of at most 64 items");
         for (const auto& item : n["sources"]) {
+            CheckMapping(item, "Source");
             Settings::Source source;
-            source.id = item["id"].as<std::string>(""); source.name = item["name"].as<std::string>("");
-            source.kind = item["kind"].as<std::string>(""); source.location = item["location"].as<std::string>("");
-            source.body = item["body"].as<std::string>("");
+            source.id = Setting(item, "id"); source.name = Setting(item, "name");
+            source.kind = Setting(item, "kind"); source.location = Setting(item, "location");
+            source.body = Setting(item, "body");
+            auto interval = SourceNumber(item, "refresh-minutes").value_or(0);
+            if (interval > sub::MaxMinutes) throw std::runtime_error("Invalid subscription interval");
+            source.refreshMinutes = (unsigned)interval;
+            CheckInterval(source);
+            source.updatedAt = SourceNumber(item, "updated-at").value_or(0);
+            if (auto info = item["usage"]) {
+                CheckMapping(info, "Subscription usage");
+                source.usage = {SourceNumber(info, "upload"), SourceNumber(info, "download"),
+                    SourceNumber(info, "total"), SourceNumber(info, "expire"), SourceNumber(info, "remaining")};
+            }
             s.sources.push_back(std::move(source));
         }
     }
     if (n["policies"]) {
         if (!n["policies"].IsSequence()) throw std::runtime_error("policies must be a sequence");
         for (const auto& item : n["policies"]) {
+            CheckMapping(item, "Policy");
             Settings::Policy p;
-            p.name = item["name"].as<std::string>(""); p.action = item["action"].as<std::string>("");
-            p.node = item["node"].as<std::string>("");
+            p.name = Setting(item, "name"); p.action = Setting(item, "action");
+            CheckAction(p.action);
+            p.node = Setting(item, "node");
             if (item["folders"]) p.folders = item["folders"].as<std::vector<std::string>>();
             if (item["suffixes"]) p.suffixes = item["suffixes"].as<std::vector<std::string>>();
             if (item["keywords"]) p.keywords = item["keywords"].as<std::vector<std::string>>();
@@ -168,13 +222,11 @@ Settings ParseSettings(const YAML::Node& n) {
         }
     } else {
         // Migrate the original single proxy rule set without changing its match behavior.
-        for (auto pair : {std::pair{"folders", &s.folders}, {"suffixes", &s.suffixes}, {"keywords", &s.keywords}})
+        Settings::Policy p; p.name = "Legacy proxy rules"; p.action = "proxy";
+        for (auto pair : {std::pair{"folders", &p.folders}, {"suffixes", &p.suffixes}, {"keywords", &p.keywords}})
             if (n[pair.first]) *pair.second = n[pair.first].as<std::vector<std::string>>();
-        if (!s.folders.empty() || !s.suffixes.empty() || !s.keywords.empty()) {
-            Settings::Policy p; p.name = "Legacy proxy rules"; p.action = "proxy";
-            p.folders = s.folders; p.suffixes = s.suffixes; p.keywords = s.keywords;
+        if (!p.folders.empty() || !p.suffixes.empty() || !p.keywords.empty())
             s.policies.push_back(std::move(p));
-        }
     }
     return s;
 }
@@ -183,6 +235,7 @@ Settings ReadSettings(const fs::path& dir) {
     return ParseSettings(YAML::Load(ReadSecret(dir / L"settings.dat")));
 }
 void SaveSettings(const fs::path& dir, const Settings& s) {
+    CheckAction(s.defaultAction);
     YAML::Node n;
     if (!s.lan.empty()) {
         const auto text = s.lan.local + " " + s.lan.remote;
@@ -198,44 +251,77 @@ void SaveSettings(const fs::path& dir, const Settings& s) {
     for (const auto& source : s.sources) {
         YAML::Node item;
         item["id"] = source.id; item["name"] = source.name; item["kind"] = source.kind;
-        item["location"] = source.location; item["body"] = source.body; sources.push_back(item);
+        item["location"] = source.location; item["body"] = source.body;
+        CheckInterval(source);
+        if (source.refreshMinutes) item["refresh-minutes"] = source.refreshMinutes;
+        if (source.updatedAt) item["updated-at"] = source.updatedAt;
+        const auto& usage = source.usage;
+        if (usage.upload) item["usage"]["upload"] = *usage.upload;
+        if (usage.download) item["usage"]["download"] = *usage.download;
+        if (usage.total) item["usage"]["total"] = *usage.total;
+        if (usage.expire) item["usage"]["expire"] = *usage.expire;
+        if (usage.remaining) item["usage"]["remaining"] = *usage.remaining;
+        sources.push_back(item);
     }
     n["sources"] = sources;
     YAML::Node policies(YAML::NodeType::Sequence);
-    auto items = s.policies;
-    if (items.empty() && (!s.folders.empty() || !s.suffixes.empty() || !s.keywords.empty())) {
-        Settings::Policy p; p.name = "Legacy proxy rules"; p.action = "proxy";
-        p.folders = s.folders; p.suffixes = s.suffixes; p.keywords = s.keywords; items.push_back(std::move(p));
-    }
-    for (const auto& p : items) {
+    auto savePolicy = [&](const Settings::Policy& p) {
+        CheckAction(p.action);
         YAML::Node item; item["name"] = p.name; item["action"] = p.action;
         item["node"] = p.node;
         item["folders"] = p.folders; item["suffixes"] = p.suffixes; item["keywords"] = p.keywords;
         item["ips"] = p.ips;
         policies.push_back(item);
+    };
+    for (const auto& p : s.policies) savePolicy(p);
+    if (s.policies.empty() && (!s.folders.empty() || !s.suffixes.empty() || !s.keywords.empty())) {
+        Settings::Policy p; p.name = "Legacy proxy rules"; p.action = "proxy";
+        p.folders = s.folders; p.suffixes = s.suffixes; p.keywords = s.keywords; savePolicy(p);
     }
     n["policies"] = policies;
     WriteSecret(dir / L"settings.dat", EmitYaml(n));
 }
-static YAML::Node Proxies(const std::string& body) {
-    auto root = YAML::Load(body);
+using ProxyIndex = std::unordered_map<std::string, YAML::Node>;
+static YAML::Node Proxies(const std::string& body, ProxyIndex* index = nullptr,
+                          sub::Usage* usage = nullptr) {
+    const auto root = YAML::Load(body);
+    CheckMapping(root, "Subscription");
     auto nodes = root["proxies"];
-    if (!nodes.IsSequence() || nodes.size() == 0 || nodes.size() > 1024)
+    if (!nodes || !nodes.IsSequence() || nodes.size() == 0 || nodes.size() > 1024)
         throw std::runtime_error("Subscription needs 1..1024 inline proxies (providers and Base64 URLs are not accepted)");
-    std::set<std::string> names;
+    ProxyIndex names;
+    names.reserve(nodes.size());
+    sub::Usage notices;
     for (const auto& node : nodes) {
-        auto name = node["name"].as<std::string>("");
-        auto type = node["type"].as<std::string>("");
+        CheckMapping(node, "Proxy");
+        auto name = Setting(node, "name");
+        if (sub::ReadNotice(name, notices)) continue;
+        auto type = Setting(node, "type");
         std::transform(type.begin(), type.end(), type.begin(), [](unsigned char c){return (char)tolower(c);});
-        if (name.empty() || name.find_first_of(",\r\n") != std::string::npos
-            || name == "DIRECT" || name == "REJECT" || name == "FolderProxy-Only"
+        if (name.find_first_not_of(' ') == std::string::npos || name.find_first_of(",\r\n\t") != std::string::npos
+            || name == "DIRECT" || name == "REJECT" || name == "REJECT-DROP" || name == "PASS"
+            || name == "GLOBAL" || name == "COMPATIBLE" || name == "FolderProxy-Only"
             || name.rfind("FolderProxy-Policy-", 0) == 0
-            || !names.insert(name).second) throw std::runtime_error("Invalid or duplicate proxy name");
+            || !names.emplace(name, node).second) throw std::runtime_error("Invalid or duplicate proxy name");
         static const std::set<std::string> allowed{"vless","vmess","trojan","ss","ssr","socks5","http","hysteria","hysteria2","tuic","wireguard","ssh","snell","mieru","anytls"};
         if (!allowed.count(type)) throw std::runtime_error("Unsupported proxy type: " + type);
         if (node["dialer-proxy"] || node["interface-name"] || node["routing-mark"])
             throw std::runtime_error("Proxy routing overrides are not accepted");
     }
+    if (names.empty()) throw std::runtime_error("订阅只包含流量或到期提示，没有可用节点");
+    if (usage) {
+        usage->FillMissing(sub::CommentUsage(body));
+        usage->FillMissing(notices);
+    }
+    // Most providers only have ordinary nodes. Avoid rebuilding their already
+    // validated YAML sequence on every index, merge and config generation.
+    if (names.size() != nodes.size()) {
+        YAML::Node filtered(YAML::NodeType::Sequence);
+        for (const auto& node : nodes)
+            if (names.count(node["name"].Scalar())) filtered.push_back(node);
+        nodes.reset(filtered);
+    }
+    if (index) *index = std::move(names);
     return nodes;
 }
 std::vector<std::string> NodeNames(const std::string& body) {
@@ -247,79 +333,146 @@ std::string SourceNodeKey(const Settings::Source& source, const std::string& nam
     // The migrated first source keeps original keys so existing policy selections stay valid.
     return source.id == "legacy" ? name : "[" + source.id + "] " + name;
 }
-std::wstring NodeLabel(const Settings& settings, const std::string& key) {
-    for (const auto& source : settings.sources) {
-        if (source.id == "legacy") {
-            for (const auto& name : NodeNames(source.body))
-                if (name == key) return Wide(source.name) + L" / " + Wide(name);
-        } else {
-            auto prefix = "[" + source.id + "] ";
-            if (key.rfind(prefix, 0) == 0) return Wide(source.name) + L" / " + Wide(key.substr(prefix.size()));
-        }
-    }
-    return Wide(key);
+std::wstring NodeCatalog::Label(const std::string& key) const {
+    auto found = labels.find(key);
+    return found == labels.end() ? DisplayText(key) : found->second;
 }
-std::string MergeSources(const std::vector<Settings::Source>& sources) {
+template<class Visit>
+static void VisitSources(const std::vector<Settings::Source>& sources, Visit visit, std::vector<sub::Usage>* usage = nullptr) {
     if (sources.empty() || sources.size() > 64) throw std::runtime_error("Configure 1..64 node sources");
-    YAML::Node root;
-    std::set<std::string> ids, keys;
-    for (const auto& source : sources) {
+    std::unordered_set<std::string> ids, keys;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        const auto& source = sources[i];
         if (source.id.empty() || source.id.size() > 64 || source.id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos
             || !ids.insert(source.id).second) throw std::runtime_error("Invalid or duplicate source id");
         if (source.name.empty() || (source.kind != "https" && source.kind != "file")) throw std::runtime_error("Invalid source name or type");
-        if (source.body.empty() || source.body.size() > 8 * 1024 * 1024) throw std::runtime_error("Empty or too large source: " + source.name);
-        for (const auto& original : Proxies(source.body)) {
-            auto proxy = YAML::Clone(original);
-            auto key = SourceNodeKey(source, proxy["name"].as<std::string>());
+        if (source.body.empty() || source.body.size() > SourceLimit) throw std::runtime_error("Empty or too large source: " + source.name);
+        CheckInterval(source);
+        auto* info = usage ? &usage->emplace_back() : nullptr;
+        for (const auto& original : Proxies(source.body, nullptr, info)) {
+            auto key = SourceNodeKey(source, original["name"].Scalar());
             if (!keys.insert(key).second) throw std::runtime_error("Duplicate merged node name");
             if (keys.size() > 1024) throw std::runtime_error("Merged sources exceed 1024 nodes");
-            proxy["name"] = key; root["proxies"].push_back(proxy);
+            visit(i, original, key);
         }
     }
-    auto text = EmitYaml(root); Proxies(text); return text;
+}
+NodeCatalog IndexSources(const std::vector<Settings::Source>& sources) {
+    NodeCatalog catalog;
+    if (sources.empty()) return catalog;
+    catalog.counts.resize(sources.size());
+    catalog.hints.reserve(sources.size());
+    VisitSources(sources, [&](size_t i, const YAML::Node& node, const std::string& key) {
+        catalog.keys.push_back(key);
+        catalog.labels.emplace(key, Wide(sources[i].name) + L" / " + Wide(node["name"].Scalar()));
+        ++catalog.counts[i];
+    }, &catalog.hints);
+    return catalog;
+}
+void NodeCatalog::ReplaceSource(size_t slot, const Settings::Source& source) {
+    auto old = counts.at(slot);
+    auto start = std::accumulate(counts.begin(), counts.begin() + static_cast<std::ptrdiff_t>(slot), size_t{});
+    if (start > keys.size() || old > keys.size() - start || slot >= hints.size())
+        throw std::logic_error("Inconsistent source index");
+    sub::Usage hint;
+    auto nodes = Proxies(source.body, nullptr, &hint);
+    if (keys.size() - old + nodes.size() > 1024) throw std::runtime_error("新节点与当前来源合计超过 1024 个，请先整理来源");
+    for (size_t i = 0; i < old; ++i) labels.erase(keys[start + i]);
+    auto first = keys.begin() + static_cast<std::ptrdiff_t>(start);
+    auto position = keys.erase(first, first + static_cast<std::ptrdiff_t>(old));
+    std::vector<std::string> replacement;
+    replacement.reserve(nodes.size());
+    auto prefix = Wide(source.name) + L" / ";
+    for (const auto& node : nodes) {
+        auto name = node["name"].Scalar();
+        auto key = SourceNodeKey(source, name);
+        if (!labels.emplace(key, prefix + Wide(name)).second) throw std::runtime_error("Duplicate merged node name");
+        replacement.push_back(std::move(key));
+    }
+    keys.insert(position, std::make_move_iterator(replacement.begin()), std::make_move_iterator(replacement.end()));
+    counts[slot] = nodes.size();
+    hints[slot] = hint;
+}
+std::string MergeSources(const std::vector<Settings::Source>& sources) {
+    YAML::Node root;
+    VisitSources(sources, [&](size_t, const YAML::Node& original, const std::string& key) {
+        auto proxy = YAML::Clone(original);
+        proxy["name"] = key;
+        root["proxies"].push_back(proxy);
+    });
+    return EmitYaml(root);
+}
+void FetchSource(Settings::Source& source) {
+    sub::Usage usage;
+    if (source.kind == "https") source.body = Download(Wide(source.location), &usage);
+    else if (source.kind == "file") source.body = ReadFile(fs::path(Wide(source.location)), SourceLimit);
+    else throw std::runtime_error("Unknown source type");
+    source.usage = usage;
+    source.updatedAt = sub::Now();
 }
 std::string ResolveSources(Settings& settings, const fs::path& dir, bool refresh) {
     if (settings.sources.empty()) {
         if (!refresh) return ReadSecret(dir / L"subscription.dat");
         return Download(Wide(settings.subscription));
     }
-    // Fetch into the caller's candidate copy. A failed source never partially replaces the saved snapshot.
-    if (refresh) for (auto& source : settings.sources) {
-        if (source.kind == "https") source.body = Download(Wide(source.location));
-        else if (source.kind == "file") {
-            auto path = fs::path(Wide(source.location));
-            if (fs::file_size(path) > 8 * 1024 * 1024) throw std::runtime_error("Node file exceeds 8 MiB");
-            source.body = ReadFile(path);
-        } else throw std::runtime_error("Unknown source type");
+    if (!refresh) return MergeSources(settings.sources);
+    std::vector<Settings::Source> pending;
+    pending.reserve(settings.sources.size());
+    for (const auto& source : settings.sources) {
+        auto& item = pending.emplace_back(Settings::Source{source.id, source.name, source.kind, source.location, {}});
+        item.refreshMinutes = source.refreshMinutes;
+        try { FetchSource(item); }
+        catch (const std::exception& e) { throw std::runtime_error("刷新来源「" + item.name + "」失败：" + e.what()); }
     }
-    return MergeSources(settings.sources);
+    auto merged = MergeSources(pending);
+    settings.sources = std::move(pending);
+    return merged;
 }
 static std::string FolderRegex(const std::string& folder) {
-    auto p = fs::path(Wide(folder));
-    if (!p.is_absolute() || p.wstring().rfind(L"\\\\", 0) == 0)
+    if (folder.size() < 3 || !((folder[0] >= 'A' && folder[0] <= 'Z') || (folder[0] >= 'a' && folder[0] <= 'z'))
+        || folder[1] != ':' || (folder[2] != '\\' && folder[2] != '/')
+        || folder.find_first_of(":*?\"<>|,", 2) != std::string::npos
+        || std::any_of(folder.begin(), folder.end(), [](unsigned char c){ return c < 32; }))
         throw std::runtime_error("Folder must be an absolute local drive path");
+    auto p = fs::path(Wide(folder));
     auto path = Utf8(p.lexically_normal().wstring());
     while (!path.empty() && (path.back() == '\\' || path.back() == '/')) path.pop_back();
     std::string pattern = "(?i)^";
     for (char c : path) {
         if (c == '\\' || c == '/') pattern += "[\\\\/]";
-        else { if (std::string(".^$|()[]{}*+?\\").find(c) != std::string::npos) pattern += '\\'; pattern += c; }
+        else { if (std::strchr(".^$|()[]{}*+?\\", c)) pattern += '\\'; pattern += c; }
     }
     pattern += "[\\\\/].*";
-    if (pattern.find(',') != std::string::npos || pattern.find('\n') != std::string::npos || pattern.find('\r') != std::string::npos)
-        throw std::runtime_error("Folder paths cannot contain commas or newlines");
     return pattern;
+}
+static bool ValidHost(const std::string& host, bool allowUnderscore) {
+    if (host.empty() || host.size() > 253) return false;
+    size_t label = 0;
+    char prev = 0;
+    for (char c : host) {
+        if (c == '.') {
+            if (!label || prev == '-') return false;
+            label = 0;
+        } else {
+            if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && !(allowUnderscore && c == '_')
+                && !(c == '-' && label)) return false;
+            if (++label > 63) return false;
+        }
+        prev = c;
+    }
+    return label && prev != '-';
 }
 static void DomainToken(std::string& token, bool suffix) {
     std::transform(token.begin(), token.end(), token.begin(), [](unsigned char c){return (char)tolower(c);});
     if (suffix && !token.empty() && token.front() == '.') token.erase(0, 1);
-    if (token.empty() || token.size() > 253) throw std::runtime_error("Empty or too long domain rule");
-    for (unsigned char c : token)
-        if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' && c != '.' && (!(!suffix && c == '_')))
-            throw std::runtime_error("Domain rules must use ASCII domain names, without URL, wildcard or comma");
+    if (suffix ? !ValidHost(token, false) : (token.empty() || token.size() > 253 ||
+        token.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-._") != std::string::npos))
+        throw std::runtime_error("Domain rules must use valid ASCII labels, without URL, wildcard or comma");
 }
 static std::pair<std::string, std::string> IpRule(std::string token) {
     // URLs are accepted as a convenience; match only their literal destination IP and port.
+    if (token.find('\0') != std::string::npos || token.find_first_of("\r\n\t ") != std::string::npos)
+        throw std::runtime_error("IP 或链接不能含空白或控制字符");
     auto scheme = token.find("://");
     bool url = scheme != std::string::npos;
     std::string port, host = token;
@@ -351,6 +504,7 @@ static std::pair<std::string, std::string> IpRule(std::string token) {
     IN_ADDR v4{}; IN6_ADDR v6{};
     int family = InetPtonA(AF_INET, ip.c_str(), &v4) == 1 ? AF_INET : InetPtonA(AF_INET6, ip.c_str(), &v6) == 1 ? AF_INET6 : 0;
     if (!family) throw std::runtime_error("请输入有效 IP、CIDR 网段或 IP 链接，如 203.0.113.10:8443");
+    if (family == AF_INET && host.front() == '[') throw std::runtime_error("只有 IPv6 地址需要方括号");
     if (url && family == AF_INET6 && host.front() != '[')
         throw std::runtime_error("IPv6 链接的地址需要方括号，如 https://[2001:db8::1]:443/");
     auto number = [](const std::string& text, int low, int high) {
@@ -373,7 +527,6 @@ std::vector<std::string> NormalizeFakeIpExclusions(const std::vector<std::string
     if (values.size() > 1024) throw std::runtime_error("fake-IP 排除列表最多支持 1024 项");
     std::vector<std::string> result;
     std::set<std::string> seen;
-    const std::regex domain(R"(^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*$)");
     for (auto value : values) {
         auto first = value.find_first_not_of(" \t\r\n");
         if (first == std::string::npos) continue;
@@ -381,27 +534,55 @@ std::vector<std::string> NormalizeFakeIpExclusions(const std::vector<std::string
         std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return (char)tolower(c); });
         auto host = value;
         if (host.rfind("*.", 0) == 0 || host.rfind("+.", 0) == 0) host.erase(0, 2);
-        if (host.size() > 253 || !std::regex_match(host, domain))
+        if (!ValidHost(host, true))
             throw std::runtime_error("无效的 fake-IP 排除项：" + value + "；请输入域名、*.example.com 或 +.example.com");
         if (seen.insert(value).second) result.push_back(std::move(value));
     }
     return result;
 }
-std::string MakeConfig(const Settings& s, const std::string& body) {
+template<class Emit>
+static void VisitConditions(const Settings::Policy& p, Emit add) {
+    if (p.name.find_first_not_of(" \t") == std::string::npos || p.name.find_first_of(",\r\n") != std::string::npos
+        || p.name.find('\0') != std::string::npos)
+        throw std::runtime_error("Policy names cannot be empty or contain commas/newlines");
+    CheckAction(p.action);
+    if (p.folders.empty() && p.suffixes.empty() && p.keywords.empty() && p.ips.empty())
+        throw std::runtime_error("Policy needs at least one matching condition");
+    // Conditions in one policy are ORed and have the same destination. Try
+    // metadata already available before asking Windows for a process path.
+    for (auto d : p.suffixes) { DomainToken(d, true); add("DOMAIN-SUFFIX," + d, ""); }
+    for (auto d : p.keywords) { DomainToken(d, false); add("DOMAIN-KEYWORD," + d, ""); }
+    for (const auto& token : p.ips) { auto rule = IpRule(token); add(rule.first, rule.second); }
+    for (const auto& f : p.folders) add("PROCESS-PATH-REGEX," + FolderRegex(f), "");
+}
+void ValidatePolicy(const Settings::Policy& policy) {
+    VisitConditions(policy, [](const std::string&, const std::string&) {});
+}
+std::string MakeConfig(const Settings& s, const std::string& body, const Egress& egress,
+                       std::string* catalogForValidation) {
+    CheckAction(s.defaultAction);
+    if (egress.interfaceName.empty() || egress.servers.empty()) throw std::runtime_error("No active adapter DNS");
     YAML::Node n;
     const bool ipv6 = s.ipv6Enabled;
     n["mode"] = "rule"; n["log-level"] = s.connectionLogging ? "info" : "warning"; n["ipv6"] = ipv6;
     n["allow-lan"] = false; n["mixed-port"] = 0;
-    n["find-process-mode"] = "always";
     n["tcp-concurrent"] = true;
     n["geo-auto-update"] = false;
     n["profile"]["store-selected"] = false;
     n["profile"]["store-fake-ip"] = false;
-    auto nodes = Proxies(body);
-    bool found = false;
-    for (const auto& p : nodes) if (p["name"].as<std::string>() == s.selected) found = true;
-    if (!found) throw std::runtime_error("Select an available proxy node first");
-    n["proxies"] = nodes;
+    ProxyIndex catalog;
+    auto nodes = Proxies(body, &catalog);
+    // Dialer chains are forbidden in Proxies(). Emit only nodes reachable
+    // through our own groups, in selection order, not provider list order.
+    // Reordering or changing unrelated nodes must not restart a running TUN.
+    std::unordered_set<std::string> active;
+    auto useNode = [&](const std::string& name) {
+        auto found = catalog.find(name);
+        if (found == catalog.end()) return false;
+        if (active.insert(name).second) n["proxies"].push_back(found->second);
+        return true;
+    };
+    if (!useNode(s.selected)) throw std::runtime_error("默认节点不可用，请在“订阅与节点”中重新选择");
     YAML::Node group;
     group["name"] = "FolderProxy-Only"; group["type"] = "select";
     group["proxies"].push_back(s.selected);
@@ -421,55 +602,38 @@ std::string MakeConfig(const Settings& s, const std::string& body) {
     dns["ipv6"] = ipv6;
     // Direct destinations and node bootstrap must use the active physical adapter's
     // DNS, not a fixed public resolver that may be unreachable on this network.
-    std::string egressInterface;
-    for (const auto& server : DirectDnsServers(&egressInterface)) {
+    for (const auto& server : egress.servers) {
         dns["default-nameserver"].push_back(server);
         dns["direct-nameserver"].push_back(server);
         dns["proxy-server-nameserver"].push_back(server);
     }
     // Bind to the same default-route adapter as DNS. Destination-based interface
     // detection can select an offline on-link subnet on another physical adapter.
-    n["interface-name"] = egressInterface;
+    n["interface-name"] = egress.interfaceName;
     dns["direct-nameserver-follow-policy"] = false;
     dns["nameserver"].push_back("https://1.1.1.1/dns-query#FolderProxy-Only");
-    // Sniff TLS/HTTP/QUIC for applications using their own DNS or cached public IPs.
-    auto sn = n["sniffer"]; sn["enable"] = true; sn["force-dns-mapping"] = true;
-    sn["parse-pure-ip"] = true; sn["override-destination"] = true;
-    sn["sniff"]["TLS"]["ports"].push_back(443);
-    sn["sniff"]["HTTP"]["ports"].push_back(80);
-    sn["sniff"]["QUIC"]["ports"].push_back(443);
+    bool hasFolders = false, hasDomains = false, hasIps = false;
     size_t policyIndex = 0;
     auto emitPolicy = [&](const Settings::Policy& p) {
         ++policyIndex;
-        if (p.name.empty() || p.name.find_first_of(",\r\n") != std::string::npos)
-            throw std::runtime_error("Policy names cannot be empty or contain commas/newlines");
-        if (p.action != "block" && p.action != "proxy" && p.action != "direct")
-            throw std::runtime_error("Policy action must be block, proxy or direct");
-        if (p.folders.empty() && p.suffixes.empty() && p.keywords.empty() && p.ips.empty())
-            throw std::runtime_error("Policy needs at least one matching condition");
+        hasFolders |= !p.folders.empty();
+        hasDomains |= !p.suffixes.empty() || !p.keywords.empty();
+        hasIps |= !p.ips.empty();
         std::string target = p.action == "block" ? "REJECT" : p.action == "direct" ? "DIRECT" : "FolderProxy-Only";
         if (p.action == "proxy" && !p.node.empty()) {
-            bool exists = false;
-            for (const auto& proxy : nodes) if (proxy["name"].as<std::string>() == p.node) exists = true;
-            if (!exists) throw std::runtime_error("Policy proxy node is missing: " + p.name + " / " + p.node);
+            if (!useNode(p.node)) throw std::runtime_error("Policy proxy node is missing: " + p.name + " / " + p.node);
             target = "FolderProxy-Policy-" + std::to_string(policyIndex);
-            for (const auto& proxy : nodes)
-                if (proxy["name"].as<std::string>() == target) throw std::runtime_error("Proxy name conflicts with a policy group");
             YAML::Node dedicated;
             dedicated["name"] = target; dedicated["type"] = "select";
             dedicated["proxies"].push_back(p.node); dedicated["empty-fallback"] = "REJECT";
             n["proxy-groups"].push_back(dedicated);
         }
-        auto add = [&](const std::string& rule, const std::string& parameters = "") {
+        VisitConditions(p, [&](const std::string& rule, const std::string& parameters) {
             n["rules"].push_back(rule + "," + target + parameters);
             // Proxy transport failure (including unsupported UDP) is a hard reject,
             // and the first matching policy still owns the flow.
             if (p.action == "proxy") n["rules"].push_back(rule + ",REJECT" + parameters);
-        };
-        for (const auto& f : p.folders) add("PROCESS-PATH-REGEX," + FolderRegex(f));
-        for (auto d : p.suffixes) { DomainToken(d, true); add("DOMAIN-SUFFIX," + d); }
-        for (auto d : p.keywords) { DomainToken(d, false); add("DOMAIN-KEYWORD," + d); }
-        for (const auto& token : p.ips) { auto rule = IpRule(token); add(rule.first, rule.second); }
+        });
     };
     if (!s.policies.empty()) {
         for (const auto& p : s.policies) emitPolicy(p);
@@ -482,50 +646,184 @@ std::string MakeConfig(const Settings& s, const std::string& body) {
     const std::string defaultTarget = s.defaultAction == "proxy" ? "FolderProxy-Only"
         : s.defaultAction == "block" ? "REJECT" : "DIRECT";
     n["rules"].push_back("MATCH," + defaultTarget);
-    return EmitYaml(n);
+    if (s.defaultAction == "proxy") n["rules"].push_back("MATCH,REJECT");
+    // Mihomo's strict mode resolves the process once, on the first process
+    // rule reached. Only detailed logging needs a process for every flow.
+    n["find-process-mode"] = s.connectionLogging ? "always" : hasFolders ? "strict" : "off";
+    auto sn = n["sniffer"];
+    sn["enable"] = hasDomains || s.connectionLogging;
+    if (hasDomains || s.connectionLogging) {
+        sn["force-dns-mapping"] = true;
+        sn["parse-pure-ip"] = true;
+        // With IP rules, use the sniffed host for domain matching only.
+        // Replacing DstIP would break no-resolve CIDR/port policies.
+        sn["override-destination"] = !hasIps;
+        if (hasIps) sn["skip-dst-address"].push_back("198.18.0.0/16");
+        sn["sniff"]["TLS"]["ports"].push_back(443);
+        sn["sniff"]["HTTP"]["ports"].push_back(80);
+        sn["sniff"]["QUIC"]["ports"].push_back(443);
+    }
+    auto runtime = EmitYaml(n);
+    if (catalogForValidation) {
+        catalogForValidation->clear();
+        if (active.size() != nodes.size()) {
+            n["proxies"] = nodes;
+            *catalogForValidation = EmitYaml(n);
+        }
+    }
+    return runtime;
 }
-LanLink CompileProfile(const fs::path& dir, bool refresh) {
+LanLink CompileProfile(const fs::path& dir, const Egress& egress) {
     auto s = ReadSettings(dir);
-    auto body = ResolveSources(s, dir, refresh);
-    auto config = MakeConfig(s, body);
+    auto body = ResolveSources(s, dir, false);
+    auto config = MakeConfig(s, body, egress);
     ValidateConfig(dir, config);
-    if (refresh) { SaveSettings(dir, s); WriteSecret(dir / L"subscription.dat", body); }
     WriteFile(dir / L"config.yaml", config);
     return s.lan;
 }
-void ValidateConfig(const fs::path& dir, const std::string& config) {
-    auto candidate = dir / L"candidate.yaml";
-    WriteFile(candidate, config);
+static DWORD RunValidator(const fs::path& dir, const fs::path& candidate) {
     auto core = ExeDir() / L"mihomo.exe";
     auto logPath = dir / L"validation.log";
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE log = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (log == INVALID_HANDLE_VALUE) Check(GetLastError(), "Create validation log");
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    WinHandle log(CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!log) WinError(GetLastError(), "Create validation log");
+    WinHandle nul(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr));
+    if (!nul) WinError(GetLastError(), "Open validator input");
     STARTUPINFOW si{sizeof(si)}; si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = si.hStdError = log; si.hStdInput = nul;
+    si.hStdOutput = si.hStdError = log.get(); si.hStdInput = nul.get();
     std::wstring args = L"\"" + core.wstring() + L"\" -t -d \"" + dir.wstring() + L"\" -f \"" + candidate.wstring() + L"\"";
     PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(core.c_str(), args.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, ExeDir().c_str(), &si, &pi);
-    DWORD error = GetLastError(); CloseHandle(log); if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!ok) { fs::remove(candidate); Check(error, "Start configuration validator"); }
-    auto wait = WaitForSingleObject(pi.hProcess, 20000);
-    DWORD code = 1;
-    if (wait != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
-    else GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); fs::remove(candidate);
-    if (code != 0) throw std::runtime_error("Mihomo configuration validation failed; see " + Utf8(logPath.wstring()));
+    if (!CreateProcessW(core.c_str(), args.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi))
+        WinError(GetLastError(), "Start configuration validator");
+    WinHandle process(pi.hProcess), thread(pi.hThread);
+    auto wait = WaitForSingleObject(process.get(), 20000);
+    if (wait != WAIT_OBJECT_0) {
+        auto error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+        TerminateProcess(process.get(), 1);
+        WaitForSingleObject(process.get(), 5000);
+        WinError(error, "Wait for configuration validator");
+    }
+    DWORD code{};
+    if (!GetExitCodeProcess(process.get(), &code)) WinError(GetLastError(), "Read validator exit code");
+    return code;
 }
-void SelfTest() {
+void ValidateConfig(const fs::path& dir, const std::string& config) {
+    TempDirectory scratch(dir);
+    auto candidate = scratch.path() / L"candidate.yaml";
+    WriteFile(candidate, config);
+    if (RunValidator(scratch.path(), candidate) != 0) {
+        auto log = dir / L"validation.log";
+        WriteFile(log, ReadFile(scratch.path() / L"validation.log"));
+        throw std::runtime_error("Mihomo configuration validation failed; see " + Utf8(log.wstring()));
+    }
+}
+static void TestFileUpdates(const fs::path& scratch) {
+    const auto a = scratch / L"first.dat", b = scratch / L"second.dat", c = scratch / L"created.dat";
+    WriteFile(a, "original"); WriteFile(b, "original");
+    auto prepare = [](FileUpdate& change) {
+        for (auto file : {L"first.dat", L"created.dat", L"second.dat"}) {
+            WriteFile(change.directory() / file, "replacement");
+            change.Add(file);
+        }
+    };
+    {
+        FileUpdate change(scratch);
+        prepare(change);
+        WinHandle locked(CreateFileW(b.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!locked) WinError(GetLastError(), "Lock rollback test fixture");
+        bool failed = false;
+        try { change.Apply(); } catch (const std::runtime_error&) { failed = true; }
+        if (!failed || ReadFile(a) != "original" || ReadFile(b) != "original" || fs::exists(c))
+            throw std::runtime_error("Partial profile write was not rolled back");
+    }
+    { FileUpdate change(scratch); prepare(change); change.Apply(); }
+    if (ReadFile(a) != "original" || ReadFile(b) != "original" || fs::exists(c))
+        throw std::runtime_error("Uncommitted profile rollback failed");
+    { FileUpdate change(scratch); prepare(change); change.Apply(); change.Commit(); }
+    if (ReadFile(a) != "replacement" || ReadFile(b) != "replacement" || ReadFile(c) != "replacement")
+        throw std::runtime_error("Profile commit failed");
+    try { ReadFile(a, 2); throw std::logic_error("File read limit ignored"); }
+    catch (const std::runtime_error&) {}
+}
+static void TestDirectConfig(const fs::path& scratch, bool validateCore, const Egress& network) {
+    const std::string a = "  - {name: A, type: socks5, server: 127.0.0.1, port: 9}\n";
+    const std::string b = "  - {name: B, type: socks5, server: 127.0.0.1, port: 10}\n";
+    const std::string c = "  - {name: C, type: socks5, server: 127.0.0.1, port: 11}\n";
+    const auto body = "proxies:\n" + a + b + c;
+    Settings s;
+    s.selected = "A";
+    auto check = [&](const char* mode, bool sniff) {
+        auto config = MakeConfig(s, body, network);
+        const auto n = YAML::Load(config);
+        if (n["find-process-mode"].as<std::string>() != mode || n["sniffer"]["enable"].as<bool>() != sniff
+            || !n["tun"]["enable"].as<bool>() || !n["tun"]["auto-route"].as<bool>()
+            || !n["tun"]["strict-route"].as<bool>() || n["tun"]["dns-hijack"].size() != 2
+            || n["tun"]["route-exclude-address"] || n["allow-lan"].as<bool>() || n["mixed-port"].as<int>() != 0)
+            throw std::runtime_error("Unexpected direct routing, TUN protection, process or sniffer mode");
+        return config;
+    };
+    auto direct = check("off", false);
+    if (NodeNames(direct) != std::vector<std::string>{"A"}
+        || direct != MakeConfig(s, "proxies:\n" + c + a, network))
+        throw std::runtime_error("Unused nodes changed the active direct configuration");
+    s.connectionLogging = true;
+    check("always", true);
+    s.connectionLogging = false;
+    s.folders = {"C:\\Sample"};
+    auto legacy = check("strict", false);
+    s.keywords = {"example"};
+    check("strict", true);
+    Settings::Policy p;
+    p.name = "Domain"; p.action = "direct"; p.suffixes = {"example.org"};
+    s.policies = {p}; // Explicit policies take precedence over any legacy fields.
+    auto domains = check("off", true);
+    if (!YAML::Load(domains)["sniffer"]["override-destination"].as<bool>())
+        throw std::runtime_error("Domain-only profile lost hostname recovery");
+    p.name = "Proxy"; p.action = "proxy"; p.node = "B"; p.suffixes.clear();
+    p.folders = {"C:\\Apps"}; p.ips = {"192.0.2.1:443"};
+    s.policies.push_back(p);
+    s.policies.push_back(p); // Multiple policies may share the same node.
+    auto mixed = check("strict", true);
+    auto parsed = YAML::Load(mixed);
+    if (parsed["sniffer"]["override-destination"].as<bool>()
+        || parsed["rules"][0].as<std::string>() != "DOMAIN-SUFFIX,example.org,DIRECT"
+        || parsed["rules"][1].as<std::string>().find("AND,((IP-CIDR,") != 0
+        || parsed["rules"][3].as<std::string>().find("PROCESS-PATH-REGEX,") != 0
+        || NodeNames(mixed) != std::vector<std::string>{"A", "B"})
+        throw std::runtime_error("Mixed IP/domain/folder policy or active-node ordering changed");
+    std::string catalog;
+    if (mixed != MakeConfig(s, "proxies:\n" + c + b + a, network, &catalog)
+        || NodeNames(catalog) != std::vector<std::string>{"C", "B", "A"})
+        throw std::runtime_error("Catalog validation must not alter the running configuration");
+    auto changed = body;
+    changed.replace(changed.find("port: 10"), 8, "port: 12");
+    if (mixed == MakeConfig(s, changed, network))
+        throw std::runtime_error("Dedicated node changes did not trigger configuration replacement");
+    if (validateCore) {
+        for (auto* config : {&direct, &legacy, &domains, &mixed, &catalog}) ValidateConfig(scratch, *config);
+    }
+    if (mixed != MakeConfig(s, "proxies:\n" + a + b, network, &catalog) || !catalog.empty())
+        throw std::runtime_error("Redundant catalog validation or runtime drift");
+}
+void SelfTest(const fs::path& scratch, bool validateCore) {
+    TestFileUpdates(scratch);
+    TestServiceUpdate(scratch);
+    // No dependency on the host's active network, adapter names or DNS.
+    const Egress network{"Test Ethernet", {"udp://192.0.2.53:53"}, 123};
+    TestDirectConfig(scratch, validateCore, network);
+    const auto generate = [&](const Settings& settings, const std::string& content) {
+        return MakeConfig(settings, content, network);
+    };
     const std::string body = "proxies:\n  - {name: TestNode, type: socks5, server: 127.0.0.1, port: 9, udp: false}\n";
     Settings s; s.selected = "TestNode";
     Settings::Policy p1; p1.name = "Direct allowlist"; p1.action = "direct";
-    p1.suffixes = {".Anthropic.com"}; p1.keywords = {"claude"};
+    p1.suffixes = {".Example.com"}; p1.keywords = {"sample"};
     Settings::Policy p2; p2.name = "Proxy apps"; p2.action = "proxy";
-    p2.folders = {"C:\\Apps\\Claude", "D:\\Test.Apps\\Agent+Tool", "D:\\中文\\代理"}; p2.suffixes = {"googleapis.com"};
+    p2.folders = {"C:\\Apps\\Sample", "D:\\Test.Apps\\Agent+Tool", "D:\\中文\\代理"}; p2.suffixes = {"example.org"};
     Settings::Policy p3; p3.name = "Block test"; p3.action = "block"; p3.keywords = {"blocked"};
     s.policies = {p1, p2, p3};
-    auto text = MakeConfig(s, body); auto n = YAML::Load(text);
+    auto text = generate(s, body); auto n = YAML::Load(text);
     if (n["hosts"]["localhost.weixin.qq.com"].as<std::string>() != "127.0.0.1"
         || n["dns"]["fake-ip-filter"].as<std::vector<std::string>>()
             != std::vector<std::string>{"localhost.weixin.qq.com"})
@@ -533,7 +831,7 @@ void SelfTest() {
     auto exclusions = s;
     exclusions.fakeIpExclusions = {" Example.COM ", "*.Example.org", "+.Example.net", "example.com", ""};
     const std::vector<std::string> expectedExclusions{"example.com", "*.example.org", "+.example.net"};
-    auto excludedConfig = YAML::Load(MakeConfig(exclusions, body));
+    auto excludedConfig = YAML::Load(generate(exclusions, body));
     if (excludedConfig["dns"]["fake-ip-filter"].as<std::vector<std::string>>() != expectedExclusions
         || excludedConfig["dns"]["fake-ip-filter-mode"].as<std::string>() != "blacklist"
         || !excludedConfig["dns"]["use-hosts"].as<bool>()
@@ -542,8 +840,8 @@ void SelfTest() {
         || !ParseSettings(YAML::Load("fake-ip-exclusions: []")).fakeIpExclusions.empty())
         throw std::runtime_error("Fake-IP exclusion normalization, migration or routing test failed");
     exclusions.fakeIpExclusions.clear();
-    if (!YAML::Load(MakeConfig(exclusions, body))["dns"]["fake-ip-filter"].IsSequence()
-        || YAML::Load(MakeConfig(exclusions, body))["dns"]["fake-ip-filter"].size() != 0)
+    if (!YAML::Load(generate(exclusions, body))["dns"]["fake-ip-filter"].IsSequence()
+        || YAML::Load(generate(exclusions, body))["dns"]["fake-ip-filter"].size() != 0)
         throw std::runtime_error("Explicit empty fake-IP exclusion list must be preserved");
     for (const auto* token : {"https://example.com", "example.com:443", "example.com,DIRECT", "a..com", "foo*bar.com", "-bad.com"}) {
         try {
@@ -552,7 +850,7 @@ void SelfTest() {
         } catch (const std::logic_error&) { throw; }
         catch (const std::runtime_error&) {}
     }
-    auto physicalDns = DirectDnsServers();
+    const auto& physicalDns = network.servers;
     if (n["dns"]["nameserver"].size() != 1
         || n["dns"]["nameserver"][0].as<std::string>() != "https://1.1.1.1/dns-query#FolderProxy-Only"
         || n["dns"]["direct-nameserver"].as<std::vector<std::string>>() != physicalDns
@@ -563,80 +861,96 @@ void SelfTest() {
     if (n["ipv6"].as<bool>() || n["dns"]["ipv6"].as<bool>())
         throw std::runtime_error("IPv6 must be disabled by default");
     auto ipv6Settings = s; ipv6Settings.ipv6Enabled = true;
-    auto enabledIpv6 = YAML::Load(MakeConfig(ipv6Settings, body));
+    auto enabledIpv6 = YAML::Load(generate(ipv6Settings, body));
     if (!enabledIpv6["ipv6"].as<bool>() || !enabledIpv6["dns"]["ipv6"].as<bool>())
         throw std::runtime_error("User-enabled core and DNS IPv6 settings must stay in sync");
-    if (BestAdapterDns({{200, {"backup"}}, {5, {}}, {10, {"primary", "secondary"}}})
+    if (BestAdapterDns({{200, {"backup", {"backup"}}}, {5, {}}, {10, {"primary", {"primary", "secondary"}}}}).servers
         != std::vector<std::string>{"primary", "secondary"}) throw std::runtime_error("Default-route DNS preference failed");
-    std::string selectedInterface;
-    auto selectedDns = BestAdapterDns({{55, {"usb-dns"}, "usb"}, {25, {"uplink-dns"}, "uplink"}}, &selectedInterface);
-    if (selectedInterface != "uplink" || selectedDns != std::vector<std::string>{"uplink-dns"}
-        || n["interface-name"].as<std::string>() != PhysicalEgressInterface()
+    auto selected = BestAdapterDns({{55, {"usb", {"usb-dns"}}}, {25, {"uplink", {"uplink-dns"}}}});
+    if (selected.interfaceName != "uplink" || selected.servers != std::vector<std::string>{"uplink-dns"}
+        || n["interface-name"].as<std::string>() != network.interfaceName
         || n["tun"]["auto-detect-interface"].as<bool>() || !n["tcp-concurrent"].as<bool>())
         throw std::runtime_error("Physical default-route egress binding/concurrent dialing failed");
+    if (network != network || !(network != Egress{"Test Ethernet", {"udp://192.0.2.54:53"}, 123})
+        || !(network != Egress{"Test Ethernet", network.servers, 124}))
+        throw std::runtime_error("Changes to DNS and interface identity must trigger a reload");
+    try { BestAdapterDns({{1, {}}}); throw std::logic_error("Adapter with no DNS was accepted"); }
+    catch (const std::runtime_error&) {}
     if (HasPhysicalIpv6DefaultRoute({1}, {2}) || !HasPhysicalIpv6DefaultRoute({1, 2}, {2}))
         throw std::runtime_error("Physical IPv6 default-route detection failed");
     if (!ParseSettings(YAML::Load("selected: TestNode\nipv6-enabled: true")).ipv6Enabled
         || ParseSettings(YAML::Load("selected: TestNode")).ipv6Enabled)
         throw std::runtime_error("IPv6 setting persistence/default migration failed");
-    for (const auto* ip : {"127.0.0.1", "0.0.0.0", "198.18.0.1", "198.19.0.1", "224.0.0.1", "169.254.1.1"}) {
+    for (const auto* ip : {"127.0.0.1", "0.0.0.0", "0.0.0.1", "198.18.0.1", "198.19.0.1", "224.0.0.1", "169.254.1.1"}) {
         SOCKADDR_IN addr{}; addr.sin_family = AF_INET; InetPtonA(AF_INET, ip, &addr.sin_addr);
         if (!DnsEndpoint(reinterpret_cast<SOCKADDR*>(&addr)).empty()) throw std::runtime_error("Unsafe DNS endpoint accepted");
     }
+    SOCKADDR_IN6 linkLocal{}; linkLocal.sin6_family = AF_INET6;
+    InetPtonA(AF_INET6, "fe80::1", &linkLocal.sin6_addr);
+    if (!DnsEndpoint(reinterpret_cast<SOCKADDR*>(&linkLocal)).empty()
+        || DnsEndpoint(reinterpret_cast<SOCKADDR*>(&linkLocal), 4) != "udp://[fe80::1%254]:53")
+        throw std::runtime_error("Link-local IPv6 DNS needs a zone");
     SOCKADDR_IN localDns{}; localDns.sin_family = AF_INET; InetPtonA(AF_INET, "10.10.10.10", &localDns.sin_addr);
     if (DnsEndpoint(reinterpret_cast<SOCKADDR*>(&localDns)) != "udp://10.10.10.10:53") throw std::runtime_error("LAN DNS formatting failed");
-    if (n["rules"].size() != 12 || n["rules"][0].as<std::string>() != "DOMAIN-SUFFIX,anthropic.com,DIRECT"
-        || n["rules"][2].as<std::string>().find("PROCESS-PATH-REGEX,") != 0
-        || n["rules"][2].as<std::string>().find(",FolderProxy-Only") == std::string::npos
-        || n["rules"][3].as<std::string>().find(",REJECT") == std::string::npos
+    if (n["rules"].size() != 12 || n["rules"][0].as<std::string>() != "DOMAIN-SUFFIX,example.com,DIRECT"
+        || n["rules"][2].as<std::string>() != "DOMAIN-SUFFIX,example.org,FolderProxy-Only"
+        || n["rules"][3].as<std::string>() != "DOMAIN-SUFFIX,example.org,REJECT"
+        || n["rules"][4].as<std::string>().find("PROCESS-PATH-REGEX,") != 0
+        || n["rules"][4].as<std::string>().find(",FolderProxy-Only") == std::string::npos
+        || n["rules"][5].as<std::string>().find(",REJECT") == std::string::npos
         || n["rules"][10].as<std::string>() != "DOMAIN-KEYWORD,blocked,REJECT"
         || n["rules"][11].as<std::string>() != "MATCH,DIRECT") throw std::runtime_error("Policy order/action test failed");
     auto unmatched = s;
     unmatched.defaultAction = "block";
-    auto blockDefault = YAML::Load(MakeConfig(unmatched, body));
+    auto blockDefault = YAML::Load(generate(unmatched, body));
     if (blockDefault["rules"][blockDefault["rules"].size() - 1].as<std::string>() != "MATCH,REJECT")
         throw std::runtime_error("Unmatched block action test failed");
     unmatched.defaultAction = "proxy";
-    auto proxyDefault = YAML::Load(MakeConfig(unmatched, body));
-    if (proxyDefault["rules"][proxyDefault["rules"].size() - 1].as<std::string>() != "MATCH,FolderProxy-Only")
+    auto proxyDefault = YAML::Load(generate(unmatched, body));
+    auto last = proxyDefault["rules"].size() - 1;
+    if (proxyDefault["rules"][last - 1].as<std::string>() != "MATCH,FolderProxy-Only"
+        || proxyDefault["rules"][last].as<std::string>() != "MATCH,REJECT")
         throw std::runtime_error("Unmatched proxy action test failed");
     if (ParseSettings(YAML::Load("default-action: block")).defaultAction != "block"
         || ParseSettings(YAML::Load("selected: TestNode")).defaultAction != "direct")
         throw std::runtime_error("Unmatched action setting migration test failed");
     unmatched.connectionLogging = true;
-    auto loggedConfig = YAML::Load(MakeConfig(unmatched, body));
+    auto loggedConfig = YAML::Load(generate(unmatched, body));
     if (loggedConfig["log-level"].as<std::string>() != "info"
-        || YAML::Load(MakeConfig(s, body))["log-level"].as<std::string>() != "warning")
+        || YAML::Load(generate(s, body))["log-level"].as<std::string>() != "warning")
         throw std::runtime_error("Optional connection logging level test failed");
     auto dedicated = s;
     dedicated.policies[1].node = "SecondNode";
     const auto twoNodes = body + "  - {name: SecondNode, type: socks5, server: 127.0.0.1, port: 10, udp: false}\n";
-    auto specific = YAML::Load(MakeConfig(dedicated, twoNodes));
+    auto specific = YAML::Load(generate(dedicated, twoNodes));
     if (specific["proxy-groups"][1]["proxies"].size() != 1
         || specific["proxy-groups"][1]["proxies"][0].as<std::string>() != "SecondNode"
         || specific["rules"][2].as<std::string>().find(",FolderProxy-Policy-2") == std::string::npos
         || specific["rules"][3].as<std::string>().find(",REJECT") == std::string::npos)
         throw std::runtime_error("Dedicated node/fail-closed test failed");
     std::swap(dedicated.policies[0], dedicated.policies[1]);
-    specific = YAML::Load(MakeConfig(dedicated, twoNodes));
+    specific = YAML::Load(generate(dedicated, twoNodes));
     if (specific["rules"][0].as<std::string>().find(",FolderProxy-Policy-1") == std::string::npos
         || specific["proxy-groups"][1]["proxies"][0].as<std::string>() != "SecondNode")
         throw std::runtime_error("Reordering must keep the dedicated node with its policy");
-    auto legacy = ParseSettings(YAML::Load("selected: TestNode\nfolders: ['C:\\Apps\\Claude']\nsuffixes: [example.com]\nkeywords: [claude]"));
+    auto legacy = ParseSettings(YAML::Load("selected: TestNode\nfolders: ['C:\\Apps\\Sample']\nsuffixes: [example.com]\nkeywords: [sample]"));
     if (legacy.policies.size() != 1 || legacy.policies[0].action != "proxy"
-        || YAML::Load(MakeConfig(legacy, body))["rules"].size() != 7)
+        || YAML::Load(generate(legacy, body))["rules"].size() != 7)
         throw std::runtime_error("Legacy migration test failed");
+    legacy.policies.clear();
+    if (YAML::Load(generate(legacy, body))["rules"].size() != 1)
+        throw std::runtime_error("Removed legacy rules became active again");
     auto empty = ParseSettings(YAML::Load("selected: TestNode\npolicies: []\nfolders: ['C:\\Legacy']"));
-    if (YAML::Load(MakeConfig(empty, body))["rules"].size() != 1)
+    if (YAML::Load(generate(empty, body))["rules"].size() != 1)
         throw std::runtime_error("Explicit empty policy list must not reactivate legacy rules");
-    auto expr = FolderRegex("C:\\Apps\\Claude");
+    auto expr = FolderRegex("C:\\Apps\\Sample");
     std::string portable = expr.substr(4); // C++ regex uses the separate icase option.
     std::regex re(portable, std::regex::icase);
-    if (!std::regex_search("C:\\Apps\\Claude\\bin\\Claude.exe", re)
-        || !std::regex_search("c:/apps/claude/new/sub/helper.exe", re)
-        || std::regex_search("C:\\Apps\\ClaudeElse\\x.exe", re)) throw std::runtime_error("Folder boundary test failed");
+    if (!std::regex_search("C:\\Apps\\Sample\\bin\\Sample.exe", re)
+        || !std::regex_search("c:/apps/sample/new/sub/helper.exe", re)
+        || std::regex_search("C:\\Apps\\SampleElse\\x.exe", re)) throw std::runtime_error("Folder boundary test failed");
     auto reject = [&](Settings bad, std::string b) {
-        try { MakeConfig(bad, b); } catch (...) { return; }
+        try { generate(bad, b); } catch (...) { return; }
         throw std::runtime_error("Invalid configuration was accepted");
     };
     Settings ipSettings; ipSettings.selected = "TestNode";
@@ -646,7 +960,7 @@ void SelfTest() {
     ipProxy.ips = {"203.0.113.10", "203.0.113.0/24", "2001:db8::1", "2001:db8::/32", "[2001:db8::1]:443"};
     Settings::Policy ipBlock; ipBlock.name = "Block IP"; ipBlock.action = "block"; ipBlock.ips = {"192.0.2.1:8080"};
     ipSettings.policies = {ipAllow, ipProxy, ipBlock};
-    auto ipConfig = YAML::Load(MakeConfig(ipSettings, twoNodes));
+    auto ipConfig = YAML::Load(generate(ipSettings, twoNodes));
     const std::vector<std::string> expectedIpRules{
         "AND,((IP-CIDR,203.0.113.10/32,no-resolve),(DST-PORT,8443)),DIRECT",
         "IP-CIDR,203.0.113.10/32,FolderProxy-Policy-2,no-resolve", "IP-CIDR,203.0.113.10/32,REJECT,no-resolve",
@@ -667,11 +981,11 @@ void SelfTest() {
         || IpRule("::/0").first != "IP-CIDR6,::/0") throw std::runtime_error("IP URL defaults or CIDR boundaries failed");
     auto parsedIps = ParseSettings(YAML::Load("selected: TestNode\npolicies:\n  - {name: DirectIP, action: direct, ips: ['203.0.113.10:8443']}"));
     if (parsedIps.policies.size() != 1 || parsedIps.policies[0].ips != std::vector<std::string>{"203.0.113.10:8443"}
-        || YAML::Load(MakeConfig(parsedIps, body))["rules"][0].as<std::string>() != expectedIpRules[0])
+        || YAML::Load(generate(parsedIps, body))["rules"][0].as<std::string>() != expectedIpRules[0])
         throw std::runtime_error("IP-only policy parsing failed");
     for (const auto* token : {"", "example.com", "256.1.1.1", "203.0.113.10/33", "203.0.113.10/-1", "203.0.113.10/",
         "2001:db8::/129", "203.0.113.10:0", "203.0.113.10:65536", "203.0.113.10:abc", "203.0.113.10:",
-        "[2001:db8::1]:", "[2001:db8::1", "ftp://203.0.113.10/", "http://example.com:8443/",
+        "[2001:db8::1]:", "[2001:db8::1", "[203.0.113.10]:80", "ftp://203.0.113.10/", "http://example.com:8443/",
         "http://user@203.0.113.10/", "http://2001:db8::1/", "203.0.113.10,DIRECT", "203.0.113.10/path"}) {
         auto invalidIp = ipSettings; invalidIp.policies[0].ips = {token}; reject(invalidIp, twoNodes);
     }
@@ -682,8 +996,23 @@ void SelfTest() {
         || mergedNames[0] != SourceNodeKey(sourceA, "TestNode")
         || mergedNames[1] != SourceNodeKey(sourceB, "TestNode")) throw std::runtime_error("Source identity/isolation test failed");
     Settings mergedSettings; mergedSettings.sources = {sourceA, sourceB}; mergedSettings.selected = mergedNames[0];
+    auto catalog = IndexSources(mergedSettings.sources);
+    if (catalog.keys != mergedNames || catalog.counts != std::vector<size_t>{1, 1}
+        || catalog.Label(mergedNames[1]) != L"Local nodes / TestNode")
+        throw std::runtime_error("Source catalog and merged keys differ");
+    if (SubscriptionLabel("https://example.invalid:8443/secret?token=private") != L"https://example.invalid:8443/…"
+        || SubscriptionLabel("https://user:secret@example.invalid/path").find(L"example.invalid") != std::wstring::npos)
+        throw std::runtime_error("Subscription address masking or userinfo check failed");
+    auto partial = mergedSettings;
+    partial.sources[0].kind = "file";
+    partial.sources[0].location = Utf8((scratch / L"local.yaml").wstring());
+    partial.sources[1].location = Utf8((scratch / L"missing.yaml").wstring());
+    WriteFile(scratch / L"local.yaml", twoNodes);
+    try { ResolveSources(partial, scratch, true); throw std::logic_error("Missing node file accepted"); }
+    catch (const std::runtime_error&) {}
+    if (partial.sources[0].body != body) throw std::runtime_error("Failed refresh partially changed a source snapshot");
     auto sourcePolicy = p2; sourcePolicy.node = mergedNames[1]; mergedSettings.policies = {sourcePolicy};
-    auto mergedConfig = YAML::Load(MakeConfig(mergedSettings, merged));
+    auto mergedConfig = YAML::Load(generate(mergedSettings, merged));
     if (mergedConfig["proxy-groups"][1]["proxies"][0].as<std::string>() != mergedNames[1])
         throw std::runtime_error("Cross-source dedicated node selection test failed");
     mergedSettings.sources[1].name = "Renamed";
@@ -704,14 +1033,14 @@ void SelfTest() {
         try { ParseLanLink(invalid); } catch (const std::runtime_error&) { continue; }
         throw std::runtime_error("Invalid LAN link accepted");
     }
-    auto roundTripDir = fs::current_path() / L".codex" / L"tmp" / L"settings-roundtrip";
+    auto roundTripDir = scratch / L"settings-roundtrip";
     SaveSettings(roundTripDir, roundTrip);
     auto restored = ReadSettings(roundTripDir);
     auto restoredBody = ResolveSources(restored, roundTripDir, false);
     if (restored.lan.local != "192.0.2.10" || restored.lan.remote != "192.0.2.11")
         throw std::runtime_error("LAN link persistence failed");
     if (restoredBody != merged || !restored.ipv6Enabled || restored.fakeIpExclusions != expectedExclusions
-        || MakeConfig(restored, restoredBody) != MakeConfig(roundTrip, merged))
+        || generate(restored, restoredBody) != generate(roundTrip, merged))
         throw std::runtime_error("Encrypted source/node/IP policy persistence test failed");
     auto rejectSources = [](const std::vector<Settings::Source>& list) {
         try { MergeSources(list); } catch (const std::exception&) { return; }
@@ -723,6 +1052,15 @@ void SelfTest() {
     mergedSettings.policies[0].node = "[removed] TestNode"; reject(mergedSettings, merged);
     auto bad = s; bad.selected = "Missing"; reject(bad, body);
     bad = s; bad.policies[0].folders = {"relative\\app"}; reject(bad, body);
+    for (auto path : {"//server/share", "\\\\server\\share", "C:relative", "C:\\apps,other", "D:/app*",
+                      "\\\\?\\C:\\apps", "C:\\apps:stream"}) {
+        bad = s; bad.policies[0].folders = {path}; reject(bad, body);
+    }
+    for (auto domain : {"a..com", "foo-.example", "-foo.test", "example.com.", "..example.org",
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.test"}) {
+        bad = s; bad.policies[0].suffixes = {domain}; reject(bad, body);
+    }
+    bad = s; bad.defaultAction = "bypass"; reject(bad, body);
     bad = s; bad.policies[0].keywords = {"foo,DIRECT"}; reject(bad, body);
     bad = s; bad.policies[0].suffixes = {"https://example.com"}; reject(bad, body);
     bad = s; bad.policies[1].node = "Missing"; reject(bad, body);
@@ -733,14 +1071,39 @@ void SelfTest() {
     catch (const YAML::Exception&) { throw; }
     catch (const std::logic_error&) { throw; }
     catch (const std::runtime_error&) {}
+    for (auto invalid : {"default-action: [block]", "default-action: null", "ipv6-enabled: typo",
+                         "default-action: block\ndefault-action: direct", "connection-logging: [true]",
+                         "sources: [{kind: file, refresh-minutes: 5}]", "sources: [{kind: https, refresh-minutes: 4}]",
+                         "sources: [{kind: https, refresh-minutes: 4294967301}]", "sources: [{usage: {total: -1}}]",
+                         "sources: [{updated-at: null}]", "sources: [{usage: {upload: 10, upload: 40}}]",
+                         "policies: [{action: proxy, node: [TestNode]}]"}) {
+        try { ParseSettings(YAML::Load(invalid)); }
+        catch (const std::runtime_error&) { continue; }
+        throw std::runtime_error("Malformed setting silently defaulted");
+    }
     try { ParseSettings(YAML::Load("default-action: fallback")); throw std::logic_error("Invalid unmatched action was accepted"); }
     catch (const std::logic_error&) { throw; }
     catch (const std::runtime_error&) {}
     reject(s, "proxies: [{name: TestNode, type: direct}]");
+    reject(s, "proxies: [{name: TestNode, type: socks5, type: direct}]");
+    reject(s, "proxies: [{name: TestNode, type: socks5, <<: {dialer-proxy: DIRECT}}]");
     reject(s, "proxies: [{name: TestNode, type: socks5, dialer-proxy: DIRECT}]");
     reject(s, "proxies: []");
     // Prove the subscription cannot import its own DIRECT rules, listeners or TUN settings.
     auto injected = body + "mixed-port: 65530\nrules: [MATCH,DIRECT]\nexternal-controller: 0.0.0.0:9090\n";
-    auto clean = YAML::Load(MakeConfig(s, injected));
+    auto clean = YAML::Load(generate(s, injected));
     if (clean["external-controller"] || clean["mixed-port"].as<int>() != 0) throw std::runtime_error("Subscription isolation test failed");
+    if (validateCore) {
+        ValidateConfig(scratch, text);
+        ValidateConfig(scratch, generate(unmatched, body));
+        ValidateConfig(scratch, generate(ipSettings, twoNodes));
+        auto lan = CompileProfile(roundTripDir, network);
+        if (lan.remote != restored.lan.remote || ReadFile(roundTripDir / L"config.yaml") != generate(restored, restoredBody))
+            throw std::runtime_error("Service profile compilation failed");
+        bool rejected = false;
+        try { ValidateConfig(scratch, "rules: [\n"); }
+        catch (const std::runtime_error&) { rejected = true; }
+        if (!rejected || !fs::is_regular_file(scratch / L"validation.log"))
+            throw std::runtime_error("Invalid Mihomo configuration was not rejected with diagnostics");
+    }
 }

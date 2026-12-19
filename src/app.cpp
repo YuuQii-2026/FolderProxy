@@ -1,9 +1,11 @@
 #include "common.h"
 #include "ui_style.h"
+#include "subscription_ui.h"
 #include "log_view.h"
 #include <shellapi.h>
 #include <shlobj.h>
-#include <thread>
+#include <future>
+#include <iterator>
 #include <sstream>
 #include <functional>
 #include <memory>
@@ -11,6 +13,7 @@
 
 static HWND mainWindow{}, nodeCombo{}, defaultActionCombo{}, connectionLogCheck{}, ipv6Check{}, sourceList{};
 static HWND btnRefresh{}, btnSources{}, btnSave{}, btnInstall{}, btnRecover{}, btnLogs{}, btnRemove{};
+static HWND btnUpdateOne{}, intervalCombo{};
 static HWND btnFakeIp{}, btnLan{};
 static LanLink lanLink;
 static HWND policyList{}, btnPolicyAdd{}, btnPolicyEdit{}, btnPolicyDelete{}, btnPolicyUp{}, btnPolicyDown{};
@@ -22,11 +25,18 @@ static UINT trayMessage{}, taskbarCreatedMessage{};
 static bool trayAdded{}, trayRunning{};
 static fs::path profile;
 static bool busy{};
+static std::future<std::wstring> pendingTask;
+static bool reloadOnSuccess{}, installedOnSuccess{};
 static bool previewMode{};
 static bool policyDragging{};
 static int policyDragIndex{-1};
 static std::vector<Settings::Policy> policies;
 static std::vector<Settings::Source> sources;
+static NodeCatalog nodeCatalog;
+static std::vector<subui::SourceState> sourceStates;
+static int selectedSource{-1}, updatingSource{-1};
+static bool syncingSources{}, automaticUpdate{};
+static std::future<SourceRefresh> pendingSource;
 static std::vector<std::string> fakeIpExclusions;
 static std::string legacySubscription;
 static std::string defaultAction{"direct"};
@@ -34,7 +44,7 @@ static std::unordered_map<HWND, std::vector<std::string>> nodeChoices;
 static std::vector<HWND> actions;
 static int currentDpi = 96;
 static int activeTab = 0;   // 0=分流策略, 1=订阅与节点, 2=服务与保护, 3=连接日志
-static int hoveredNav = -1; // -1=none, 0..3=nav items, 4=status card
+static int hoveredNav = -1; // -1=none, 0..3=nav items, 4=status, 5=subscription
 static bool trackingMouse = false;
 static std::wstring statusText;
 static std::wstring badgeText;
@@ -44,7 +54,7 @@ static std::vector<logview::Entry> allLogEntries;
 static std::vector<size_t> filteredLogIdx;
 static logview::FileStamp lastLogStamp{};
 static fs::path lastLogPath;
-static std::unordered_map<std::wstring, ULONGLONG> logViewOffsets;
+static std::unordered_map<std::wstring, logview::FileStamp> logViewOffsets;
 static bool logPaused = false;
 static bool logFileExists = false;
 static const wchar_t* ActionLabel(const std::string& action);
@@ -54,6 +64,7 @@ static HANDLE guiInstance{};
 static constexpr wchar_t SettingsClass[] = L"FolderProxySettings";
 
 enum {ID_REFRESH=101, ID_ADD_FOLDER, ID_SAVE, ID_INSTALL, ID_REMOVE, ID_RECOVER, ID_LOGS, ID_SOURCES,
+      ID_UPDATE_ONE, ID_INTERVAL,
       ID_POLICY_ADD=301, ID_POLICY_EDIT, ID_POLICY_DELETE, ID_POLICY_UP, ID_POLICY_DOWN,
       ID_POLICY_EDITOR_SAVE=401, ID_POLICY_EDITOR_CANCEL, ID_POLICY_EDITOR_PICK,
       ID_IPV6_TOGGLE=501, ID_FAKE_IP, ID_LAN_LINK,
@@ -61,13 +72,14 @@ enum {ID_REFRESH=101, ID_ADD_FOLDER, ID_SAVE, ID_INSTALL, ID_REMOVE, ID_RECOVER,
       ID_LOG_CLEAR_VIEW=610, ID_LOG_SHOW_ALL, ID_LOG_CLEAR_DISK,
       ID_LOG_DETAIL_COPY=620, ID_LOG_DETAIL_CLOSE,
       ID_TRAY_OPEN=201, ID_TRAY_RESTART, ID_TRAY_RESTORE, ID_TRAY_EXIT,
-      WM_TASK_DONE = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_SHOW_SETTINGS = WM_APP + 3};
+      WM_TRAY = WM_APP + 2, WM_SHOW_SETTINGS = WM_APP + 3};
 
 struct MainLayout {
     RECT sidebar{};
     RECT emblem{};
     RECT navRect[4]{};
     RECT sideStatusCard{};
+    RECT sideUsage{};
     RECT content{};
     RECT pageHeader{};
     // Tab 0: Policies
@@ -77,6 +89,7 @@ struct MainLayout {
     // Tab 1: Sources & Default Node
     RECT cardSources{};
     RECT sourceFrame{};
+    RECT cardUsage{};
     RECT cardDefaultNode{};
     // Tab 2: Service & Protection
     RECT cardStatus{};
@@ -93,28 +106,24 @@ struct MainLayout {
 static MainLayout layout{};
 
 static int S(int v) { return ui::Scale(v, currentDpi); }
+static bool ShowUsageSummary() {
+    return activeTab != 1 && selectedSource >= 0 && selectedSource < (int)sources.size()
+        && layout.sideUsage.top > layout.navRect[3].bottom + S(10) && sources[selectedSource].kind == "https";
+}
 
 static void ApplyFontsToControls() {
-    for (HWND h : {nodeCombo, defaultActionCombo, policyList, sourceList, logList, logSearchEdit, logFilterCombo}) {
+    for (HWND h : {nodeCombo, intervalCombo, defaultActionCombo, policyList, sourceList, logList, logSearchEdit, logFilterCombo}) {
         if (h) SendMessageW(h, WM_SETFONT, (WPARAM)fonts.body, TRUE);
     }
-    for (HWND h : {btnRefresh, btnSources, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
+    for (HWND h : {btnRefresh, btnSources, btnUpdateOne, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
                    btnSave, btnInstall, btnRecover, btnLogs, btnRemove, btnFakeIp, btnLan, btnLogPause, btnLogRefresh, btnLogClear, btnLogOpen}) {
         if (h) ui::UpdateButtonStyle(h, fonts.button, currentDpi);
     }
     for (HWND h : {connectionLogCheck, ipv6Check}) {
         if (h) ui::UpdateToggleStyle(h, fonts.subtitle, currentDpi);
     }
-    if (nodeCombo) {
-        SendMessageW(nodeCombo, CB_SETITEMHEIGHT, (WPARAM)-1, S(28));
-        SendMessageW(nodeCombo, CB_SETITEMHEIGHT, 0, S(24));
-    }
-    for (HWND cb : {defaultActionCombo, logFilterCombo}) {
-        if (cb) {
-            SendMessageW(cb, CB_SETITEMHEIGHT, (WPARAM)-1, S(26));
-            SendMessageW(cb, CB_SETITEMHEIGHT, 0, S(24));
-        }
-    }
+    for (HWND cb : {nodeCombo, defaultActionCombo, logFilterCombo, intervalCombo})
+        if (cb) ui::StyleCombo(cb, currentDpi);
     if (policyList) ui::SetListViewRowHeight(policyList, S(34));
     if (sourceList) ui::SetListViewRowHeight(sourceList, S(32));
     if (logList)    ui::SetListViewRowHeight(logList,    S(32));
@@ -131,7 +140,17 @@ static void RefreshStatusBadge() {
         badgeText = L"处理中…";
         return;
     }
-    if (statusText.find(L"服务运行中") == 0 && statusText.find(L"TUN 已建立") != std::wstring::npos) {
+    bool registered = statusText.find(L"持久保护已登记") != std::wstring::npos;
+    if (statusText.find(L"无法查询") != std::wstring::npos) {
+        statusTone = 3;
+        badgeText = L"保护状态未知";
+    } else if (statusText.find(L"尚未安装") == 0) {
+        statusTone = registered ? 3 : 0;
+        badgeText = registered ? L"服务缺失 · 有过滤规则" : L"未安装服务";
+    } else if (!registered) {
+        statusTone = 3;
+        badgeText = L"未启用系统保护";
+    } else if (statusText.find(L"服务运行中") == 0 && statusText.find(L"TUN 已建立") != std::wstring::npos) {
         statusTone = 1;
         badgeText = L"运行中 · TUN 就绪";
     } else if (statusText.find(L"等待 TUN") != std::wstring::npos || statusText.find(L"正在启动") != std::wstring::npos) {
@@ -141,8 +160,8 @@ static void RefreshStatusBadge() {
         statusTone = 3;
         badgeText = L"已停止 · 保护保留";
     } else {
-        statusTone = 0;
-        badgeText = L"未安装服务";
+        statusTone = 2;
+        badgeText = L"服务状态变化中";
     }
 }
 
@@ -161,6 +180,7 @@ static void UpdateTabVisibility() {
     };
     show({policyList, defaultActionCombo, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown}, activeTab == 0);
     show({sourceList, btnSources, btnRefresh, nodeCombo}, activeTab == 1);
+    show({btnUpdateOne, intervalCombo}, activeTab == 1 && selectedSource >= 0 && sources[selectedSource].kind == "https");
     show({btnInstall, btnRecover, btnLogs, btnRemove, btnFakeIp, btnLan, connectionLogCheck, ipv6Check}, activeTab == 2);
     show({logList, logSearchEdit, logFilterCombo, btnLogPause, btnLogRefresh, btnLogClear, btnLogOpen}, activeTab == 3);
 }
@@ -184,15 +204,13 @@ static void ResizePolicyColumns() {
 static void ResizeSourceColumns() {
     if (!sourceList) return;
     RECT rc{}; GetClientRect(sourceList, &rc);
-    int totalW = max(S(380), (int)(rc.right - rc.left) - S(4));
-    int wName = S(148);
-    int wKind = S(96);
-    int wCnt  = S(72);
-    int wLoc  = max(S(140), totalW - wName - wKind - wCnt);
-    ListView_SetColumnWidth(sourceList, 0, wName);
-    ListView_SetColumnWidth(sourceList, 1, wKind);
-    ListView_SetColumnWidth(sourceList, 2, wCnt);
-    ListView_SetColumnWidth(sourceList, 3, wLoc);
+    int total = max(S(468), (int)(rc.right - rc.left) - S(3));
+    int widths[]{0, std::clamp(total * 13 / 100, S(62), S(104)),
+                    std::clamp(total / 10, S(48), S(76)), std::clamp(total * 18 / 100, S(93), S(156)),
+                    std::clamp(total * 18 / 100, S(94), S(144)), std::clamp(total * 16 / 100, S(82), S(142))};
+    widths[0] = total;
+    for (int i = 1; i < 6; ++i) widths[0] -= widths[i];
+    for (int i = 0; i < 6; ++i) ListView_SetColumnWidth(sourceList, i, widths[i]);
 }
 
 static void ResizeLogColumns() {
@@ -218,7 +236,7 @@ static void UpdateLayout(int clientW, int clientH) {
     int emblemSz = S(32);
     layout.emblem = {S(18), S(20), S(18) + emblemSz, S(20) + emblemSz};
 
-    int navX = S(12), navW = sideW - S(24), navH = S(40), navY = S(78), navGap = S(6);
+    int navX = S(12), navW = sideW - S(24), navH = S(44), navY = S(86), navGap = S(7);
     for (int i = 0; i < 4; ++i) {
         layout.navRect[i] = {navX, navY + i * (navH + navGap), navX + navW, navY + i * (navH + navGap) + navH};
     }
@@ -227,6 +245,7 @@ static void UpdateLayout(int clientW, int clientH) {
     int saveY = clientH - S(18) - saveH;
     int statusCardH = S(54);
     layout.sideStatusCard = {navX, saveY - S(10) - statusCardH, navX + navW, saveY - S(10)};
+    layout.sideUsage = {navX, layout.sideStatusCard.top - S(112), navX + navW, layout.sideStatusCard.top - S(10)};
 
     int M = S(22);
     layout.content = {sideW, 0, clientW, clientH};
@@ -246,10 +265,12 @@ static void UpdateLayout(int clientW, int clientH) {
     layout.policyFrame = {contentX + P, tbY + tbH + S(12), contentX + contentW - P, layout.fallbackBar.top - S(10)};
 
     // Tab 1: Sources & Default Node
-    int cardNodeH = S(116);
+    int cardNodeH = S(76);
     int cardGap = S(12);
     layout.cardDefaultNode = {contentX, bodyBottom - cardNodeH, contentX + contentW, bodyBottom};
-    layout.cardSources = {contentX, bodyTop, contentX + contentW, max<int>(bodyTop + S(160), layout.cardDefaultNode.top - cardGap)};
+    int usageBottom = layout.cardDefaultNode.top - cardGap;
+    layout.cardUsage = {contentX, usageBottom - S(212), contentX + contentW, usageBottom};
+    layout.cardSources = {contentX, bodyTop, contentX + contentW, layout.cardUsage.top - cardGap};
     layout.sourceFrame = {contentX + P, layout.cardSources.top + S(54), contentX + contentW - P, layout.cardSources.bottom - P};
 
     // Tab 2: Service & Protection (3 cards: Status + Options + Service Actions)
@@ -267,7 +288,7 @@ static void UpdateLayout(int clientW, int clientH) {
     }
 
     int cardSvcTop = layout.cardOptions.bottom + cardGap;
-    int cardSvcH = S(254);
+    int cardSvcH = S(340);
     layout.cardService = {contentX, cardSvcTop, contentX + contentW, min<int>(bodyBottom, cardSvcTop + cardSvcH)};
     int innerSvcTop = layout.cardService.top + S(42);
     int innerSvcH = max(S(168), (int)(layout.cardService.bottom - S(8)) - innerSvcTop);
@@ -288,7 +309,11 @@ static void UpdateLayout(int clientW, int clientH) {
 
     if (!btnSave) return;
 
-    HDWP hdwp = BeginDeferWindowPos(26);
+    HDWP hdwp = BeginDeferWindowPos(32);
+    auto comboY = [](HWND h, int center) {
+        RECT r{}; GetWindowRect(h, &r);
+        return center - (r.bottom - r.top) / 2;
+    };
     auto move = [&](HWND h, int x, int y, int w, int hgt) {
         if (!h) return;
         if (hdwp) hdwp = DeferWindowPos(hdwp, h, nullptr, x, y, max(1, w), max(1, hgt), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -307,7 +332,7 @@ static void UpdateLayout(int clientW, int clientH) {
     move(btnPolicyDown,   px, tbY, wBtn, tbH);
     move(btnPolicyDelete, contentX + contentW - P - wBtn, tbY, wBtn, tbH);
     int fbComboW = S(168);
-    int fbComboY = layout.fallbackBar.top + ((layout.fallbackBar.bottom - layout.fallbackBar.top) - S(32)) / 2;
+    int fbComboY = comboY(defaultActionCombo, (layout.fallbackBar.top + layout.fallbackBar.bottom) / 2);
     move(defaultActionCombo, layout.fallbackBar.right - fbComboW, fbComboY, fbComboW, S(260));
     move(policyList, layout.policyFrame.left + S(2), layout.policyFrame.top + S(2),
          (layout.policyFrame.right - layout.policyFrame.left) - S(4),
@@ -321,7 +346,11 @@ static void UpdateLayout(int clientW, int clientH) {
     move(sourceList, layout.sourceFrame.left + S(2), layout.sourceFrame.top + S(2),
          (layout.sourceFrame.right - layout.sourceFrame.left) - S(4),
          (layout.sourceFrame.bottom - layout.sourceFrame.top) - S(4));
-    move(nodeCombo, contentX + P, layout.cardDefaultNode.top + S(66), contentW - P * 2, S(260));
+    int ctrlRight = layout.cardUsage.right - P;
+    move(btnUpdateOne, ctrlRight - S(88), layout.cardUsage.top + S(15), S(88), S(32));
+    move(intervalCombo, ctrlRight - S(220), comboY(intervalCombo, layout.cardUsage.top + S(31)), S(122), S(340));
+    int nodeX = contentX + P + S(187);
+    move(nodeCombo, nodeX, comboY(nodeCombo, layout.cardDefaultNode.top + S(38)), ctrlRight - nodeX, S(260));
 
     // Tab 2 controls
     int togW = S(104), togH = S(28);
@@ -353,7 +382,7 @@ static void UpdateLayout(int clientW, int clientH) {
     move(logSearchEdit, layout.logSearchFrame.left + S(10), searchInnerY,
          (layout.logSearchFrame.right - layout.logSearchFrame.left) - S(20), singleH + S(2));
     int lx = layout.logSearchFrame.right + lGap;
-    move(logFilterCombo, lx, logTbY, wFilter, S(240)); lx += wFilter + lGap;
+    move(logFilterCombo, lx, comboY(logFilterCombo, logTbY + logTbH / 2), wFilter, S(240)); lx += wFilter + lGap;
     move(btnLogPause,    lx, logTbY, wPause,  logTbH); lx += wPause  + lGap;
     move(btnLogRefresh,  lx, logTbY, wRef,    logTbH); lx += wRef    + lGap;
     move(btnLogClear,    lx, logTbY, wClear,  logTbH); lx += wClear  + lGap;
@@ -375,7 +404,7 @@ static void SelectTab(int tab) {
     UpdateTabVisibility();
     RECT rc{}; GetClientRect(mainWindow, &rc);
     UpdateLayout(rc.right - rc.left, rc.bottom - rc.top);
-    if (activeTab == 3) RefreshLogs(true);
+    if (activeTab == 3 && (!logPaused || lastLogPath.empty())) RefreshLogs(true);
 }
 
 static void DrawNavIcon(Gdiplus::Graphics& g, int index, float x, float y, float sz, COLORREF col) {
@@ -429,14 +458,14 @@ static void DrawNavIcon(Gdiplus::Graphics& g, int index, float x, float y, float
     }
 }
 
-static void PaintMainWindow(HWND hwnd) {
+static void PaintMainWindow(HWND hwnd, HDC printTarget = nullptr) {
     PAINTSTRUCT ps{};
-    HDC hdc = BeginPaint(hwnd, &ps);
+    HDC hdc = printTarget ? printTarget : BeginPaint(hwnd, &ps);
     RECT client{};
     GetClientRect(hwnd, &client);
     int w = client.right - client.left;
     int h = client.bottom - client.top;
-    if (w <= 0 || h <= 0) { EndPaint(hwnd, &ps); return; }
+    if (w <= 0 || h <= 0) { if (!printTarget) EndPaint(hwnd, &ps); return; }
 
     HDC mem = CreateCompatibleDC(hdc);
     HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
@@ -450,17 +479,18 @@ static void PaintMainWindow(HWND hwnd) {
         g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        // Sidebar background & right divider
-        Gdiplus::SolidBrush sideBg(ui::ToGdip(ui::kSidebar));
+        // The lower end matches the owner-drawn Save button's background.
+        Gdiplus::LinearGradientBrush sideBg(Gdiplus::PointF(0.f, 0.f), Gdiplus::PointF(0.f, (float)h),
+                                           ui::ToGdip(RGB(30, 49, 80)), ui::ToGdip(ui::kSidebar));
         g.FillRectangle(&sideBg, 0, 0, (int)layout.sidebar.right, h);
-        Gdiplus::Pen sideLine(ui::ToGdip(ui::kBorder), 1.0f);
-        g.DrawLine(&sideLine, (float)layout.sidebar.right - 0.5f, 0.0f, (float)layout.sidebar.right - 0.5f, (float)h);
+        Gdiplus::Pen sideLine(ui::ToGdip(ui::kNavMuted, 52), 1.0f);
+        g.DrawLine(&sideLine, S(19), S(69), (int)layout.sidebar.right - S(19), S(69));
 
         // Brand emblem & title
         ui::DrawShieldGlyph(g, (float)layout.emblem.left, (float)layout.emblem.top,
                             (float)(layout.emblem.right - layout.emblem.left), false, false);
-        ui::DrawTextAt(mem, fonts.title, ui::kTextPrimary, layout.emblem.right + S(10), S(17), L"FolderProxy", currentDpi);
-        ui::DrawTextAt(mem, fonts.badge, ui::kTextMuted, layout.emblem.right + S(10), S(40), L"目录分流代理", currentDpi);
+        ui::DrawTextAt(mem, fonts.title, ui::kCard, layout.emblem.right + S(10), S(15), L"FolderProxy", currentDpi);
+        ui::DrawTextAt(mem, fonts.badge, ui::kNavMuted, layout.emblem.right + S(10), S(40), L"目录分流代理", currentDpi);
 
         // Sidebar navigation items
         const wchar_t* navLabels[4] = {L"分流策略", L"订阅与节点", L"服务与保护", L"连接日志"};
@@ -471,18 +501,18 @@ static void PaintMainWindow(HWND hwnd) {
             if (active || hover) {
                 Gdiplus::GraphicsPath p;
                 ui::AddRoundedRect(p, (float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top), (float)S(8));
-                Gdiplus::SolidBrush fb(ui::ToGdip(active ? ui::kAccentSoft : RGB(238, 242, 247)));
+                Gdiplus::SolidBrush fb(ui::ToGdip(active ? RGB(45, 75, 112) : RGB(41, 62, 94)));
                 g.FillPath(&fb, &p);
             }
             if (active) {
                 Gdiplus::GraphicsPath bar;
                 ui::AddRoundedRect(bar, (float)(r.left + S(2)), (float)(r.top + S(10)), (float)S(3), (float)(r.bottom - r.top - S(20)), (float)S(2));
-                Gdiplus::SolidBrush ab(ui::ToGdip(ui::kAccent));
+                Gdiplus::SolidBrush ab(ui::ToGdip(ui::kNavActive));
                 g.FillPath(&ab, &bar);
             }
-            COLORREF iconCol = active ? ui::kAccent : ui::kTextMuted;
-            COLORREF textCol = active ? ui::kAccentDark : ui::kTextLabel;
-            float iconSz = (float)S(17);
+            COLORREF iconCol = active ? ui::kNavActive : ui::kNavMuted;
+            COLORREF textCol = active || hover ? ui::kCard : RGB(204, 218, 237);
+            float iconSz = (float)S(18);
             DrawNavIcon(g, i, (float)(r.left + S(14)), (float)r.top + ((float)(r.bottom - r.top) - iconSz) * 0.5f, iconSz, iconCol);
             RECT tr{r.left + S(40), r.top, r.right - S(8), r.bottom};
             HGDIOBJ oldF = SelectObject(mem, active ? fonts.navActive : fonts.nav);
@@ -491,6 +521,9 @@ static void PaintMainWindow(HWND hwnd) {
             SelectObject(mem, oldF);
         }
 
+        if (ShowUsageSummary())
+            subui::DrawSummary(mem, g, fonts, layout.sideUsage, currentDpi, sources[selectedSource],
+                nodeCatalog.UsageAt(sources, selectedSource), sourceStates[selectedSource], hoveredNav == 5);
         // Sidebar bottom live status card
         COLORREF bFill{}, bBorder{}, bDot{}, bText{};
         ui::GetStatusColors(statusTone, bFill, bBorder, bDot, bText);
@@ -498,9 +531,9 @@ static void PaintMainWindow(HWND hwnd) {
             RECT r = layout.sideStatusCard;
             Gdiplus::GraphicsPath sp;
             ui::AddRoundedRect(sp, (float)r.left, (float)r.top, (float)(r.right - r.left) - 1.0f, (float)(r.bottom - r.top) - 1.0f, (float)S(9));
-            Gdiplus::SolidBrush sf(ui::ToGdip(hoveredNav == 4 ? RGB(241, 245, 249) : ui::kCard));
+            Gdiplus::SolidBrush sf(ui::ToGdip(hoveredNav == 4 ? RGB(43, 64, 97) : RGB(31, 47, 75)));
             g.FillPath(&sf, &sp);
-            Gdiplus::Pen sb(ui::ToGdip(hoveredNav == 4 ? ui::kInputBorder : ui::kBorder), 1.0f);
+            Gdiplus::Pen sb(ui::ToGdip(ui::kNavMuted, hoveredNav == 4 ? 120 : 55), 1.0f);
             g.DrawPath(&sb, &sp);
 
             float d = (float)S(8);
@@ -511,9 +544,9 @@ static void PaintMainWindow(HWND hwnd) {
             Gdiplus::SolidBrush dFill(ui::ToGdip(bDot));
             g.FillEllipse(&dFill, dx, dy, d, d);
 
-            ui::DrawTextAt(mem, fonts.badge, ui::kTextPrimary, r.left + S(27), r.top + S(10),
+            ui::DrawTextAt(mem, fonts.label, ui::kCard, r.left + S(27), r.top + S(9),
                            badgeText, currentDpi, (r.right - r.left) - S(34));
-            ui::DrawTextAt(mem, fonts.badge, ui::kTextMuted, r.left + S(27), r.top + S(29),
+            ui::DrawTextAt(mem, fonts.badge, ui::kNavMuted, r.left + S(27), r.top + S(29),
                            activeTab == 2 ? L"服务保护视图" : L"点击查看状态 →", currentDpi, (r.right - r.left) - S(34));
         }
 
@@ -556,7 +589,7 @@ static void PaintMainWindow(HWND hwnd) {
         } else if (activeTab == 1) {
             ui::DrawTextAt(mem, fonts.pageTitle, ui::kTextPrimary, cx, layout.pageHeader.top, L"订阅与节点", currentDpi);
             ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, cx, layout.pageHeader.top + S(31),
-                           L"支持多订阅链接与本地节点文件，本地 DPAPI 加密存储", currentDpi, cw);
+                           L"选择来源查看用量与有效期 · 自动更新仅在设置窗口或托盘运行时生效", currentDpi, cw);
 
             ui::DrawCard(g, layout.cardSources, currentDpi);
             int sx = layout.cardSources.left + S(18);
@@ -566,12 +599,16 @@ static void PaintMainWindow(HWND hwnd) {
                              ui::kAccentSoft, ui::kAccentBorder, ui::kAccent, ui::kAccentDark, sourceSummaryText, currentDpi, false);
             }
             ui::DrawTableFrame(g, layout.sourceFrame, currentDpi);
+            const bool selected = selectedSource >= 0 && selectedSource < (int)sources.size();
+            auto info = selected ? nodeCatalog.UsageAt(sources, selectedSource) : sub::Usage{};
+            subui::DrawUsage(mem, g, fonts, layout.cardUsage, currentDpi,
+                selected ? &sources[selectedSource] : nullptr, &info,
+                selected ? &sourceStates[selectedSource] : nullptr, selected && selectedSource == updatingSource);
 
             ui::DrawCard(g, layout.cardDefaultNode, currentDpi);
-            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardDefaultNode.top + S(16), L"默认出口节点", currentDpi);
-            ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, sx, layout.cardDefaultNode.top + S(41),
-                           L"用于旧配置兼容与通用 DNS 解析；连接失败不会回退直连，每条代理策略也可另选专属节点",
-                           currentDpi, (layout.cardDefaultNode.right - layout.cardDefaultNode.left) - S(36));
+            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardDefaultNode.top + S(17), L"默认出口节点", currentDpi);
+            ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, sx, layout.cardDefaultNode.top + S(42),
+                           L"通用 DNS 与跟随默认的策略", currentDpi, S(182));
         } else if (activeTab == 2) {
             ui::DrawTextAt(mem, fonts.pageTitle, ui::kTextPrimary, cx, layout.pageHeader.top, L"服务与保护", currentDpi);
             ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, cx, layout.pageHeader.top + S(31),
@@ -606,8 +643,9 @@ static void PaintMainWindow(HWND hwnd) {
             SetTextColor(mem, RGB(30, 64, 175));
             int fallback = defaultActionCombo ? (int)SendMessageW(defaultActionCombo, CB_GETCURSEL, 0, 0) : 0;
             const std::string action = fallback == 1 ? "block" : fallback == 2 ? "proxy" : "direct";
-            std::wstring notice = L"未命中规则的流量：" + std::wstring(ActionLabel(action)) +
-                L"；内核不可用时整机暂停外网。关闭窗口后服务继续运行。";
+            std::wstring notice = L"未命中：" + std::wstring(ActionLabel(action)) +
+                (action == "direct" ? L"（经 TUN，不走代理节点）" : L"") +
+                L"。内核不可用时暂停外网，关闭窗口不停止服务。";
             DrawTextW(mem, notice.c_str(), (int)notice.size(), &ntr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(mem, oldNF);
 
@@ -616,7 +654,7 @@ static void PaintMainWindow(HWND hwnd) {
             ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardOptions.top + S(13), L"运行选项", currentDpi);
             struct OptRowInfo { const wchar_t* title; const wchar_t* desc; };
             const OptRowInfo optRows[2] = {
-                {L"记录连接明细", L"记录连接域名、命中规则与出口节点，便于排查分流问题"},
+                {L"记录连接明细", L"排查时开启，记录进程、域名和分流结果；关闭可减少开销"},
                 {L"启用 IPv6",   L"启用 IPv6 流量接管与路由（需当前物理网络支持 IPv6 默认路由）"},
             };
             Gdiplus::Pen divPen(ui::ToGdip(RGB(241, 245, 249)), 1.0f);
@@ -664,7 +702,7 @@ static void PaintMainWindow(HWND hwnd) {
             ui::DrawTextAt(mem, fonts.subtitle, subCol, cx, layout.pageHeader.top + S(31), sub, currentDpi, cw - S(180));
 
             bool isViewCleared = false;
-            if (auto it = logViewOffsets.find(lastLogPath.wstring()); it != logViewOffsets.end() && it->second > 0) isViewCleared = true;
+            if (auto it = logViewOffsets.find(lastLogPath.wstring()); it != logViewOffsets.end() && it->second.size) isViewCleared = true;
             std::wstring cntLabel = (filteredLogIdx.size() == allLogEntries.size())
                 ? (std::to_wstring(allLogEntries.size()) + L" 条记录")
                 : (std::to_wstring(filteredLogIdx.size()) + L" / " + std::to_wstring(allLogEntries.size()) + L" 条");
@@ -691,7 +729,7 @@ static void PaintMainWindow(HWND hwnd) {
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
-    EndPaint(hwnd, &ps);
+    if (!printTarget) EndPaint(hwnd, &ps);
 }
 
 static std::wstring Text(HWND control) {
@@ -706,25 +744,27 @@ static std::vector<std::string> Lines(HWND control) {
     }
     return out;
 }
-static std::string CachedBody(const Settings& settings) {
-    return settings.sources.empty() ? ReadSecret(profile / L"subscription.dat") : MergeSources(settings.sources);
-}
-static void PopulateNodes(HWND combo, const Settings& settings, const std::string& selected) {
+static void PopulateNodes(HWND combo, const std::string& selected, bool allowDefault = false) {
     SendMessageW(combo, CB_RESETCONTENT, 0, 0);
     auto& choices = nodeChoices[combo]; choices.clear();
     int choose = -1;
-    if (!settings.sources.empty() || fs::exists(profile / L"subscription.dat")) {
-        for (const auto& name : NodeNames(CachedBody(settings))) {
-            auto label = NodeLabel(settings, name);
-            int index = (int)SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)label.c_str());
-            choices.push_back(name);
-            if (name == selected || (selected.empty() && choose < 0)) choose = index;
+    if (allowDefault && !nodeCatalog.keys.empty()) {
+        if (SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)L"跟随默认节点") >= 0) {
+            choices.emplace_back();
+            if (selected.empty()) choose = 0;
         }
     }
+    for (const auto& name : nodeCatalog.keys) {
+        const auto& label = nodeCatalog.labels.at(name);
+        int index = (int)SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+        if (index < 0) continue;
+        choices.push_back(name);
+        if (name == selected || (selected.empty() && choose < 0)) choose = index;
+    }
     if (choose < 0 && !selected.empty()) {
-        auto label = NodeLabel(settings, selected) + L" （已不存在，请重选）";
-        choose = (int)SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)label.c_str()); choices.push_back(selected);
-        SendMessageW(combo, CB_SETITEMDATA, choose, 1);
+        auto label = nodeCatalog.Label(selected) + L" （已不存在，请重选）";
+        choose = (int)SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+        if (choose >= 0) { choices.push_back(selected); SendMessageW(combo, CB_SETITEMDATA, choose, 1); }
     }
     SendMessageW(combo, CB_SETCURSEL, choose, 0);
 }
@@ -736,12 +776,19 @@ static std::string ChosenNode(HWND combo) {
 static Settings Gather() {
     Settings s; s.subscription = legacySubscription; s.selected = ChosenNode(nodeCombo);
     int fallback = (int)SendMessageW(defaultActionCombo, CB_GETCURSEL, 0, 0);
+    if (fallback < 0 || fallback > 2) throw std::runtime_error("请选择未命中规则的处理动作");
     s.defaultAction = fallback == 1 ? "block" : fallback == 2 ? "proxy" : "direct";
     s.connectionLogging = connectionLogCheck && SendMessageW(connectionLogCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
     s.ipv6Enabled = ipv6Check && SendMessageW(ipv6Check, BM_GETCHECK, 0, 0) == BST_CHECKED;
     s.fakeIpExclusions = fakeIpExclusions;
     s.lan = lanLink;
-    s.sources = sources; s.policies = policies; return s;
+    s.sources = sources; s.policies = policies;
+    if (!sources.empty()) {
+        s.subscription.clear();
+        for (const auto& source : sources)
+            if (source.id == "legacy" && source.kind == "https") s.subscription = source.location;
+    }
+    return s;
 }
 static const wchar_t* ActionLabel(const std::string& action) {
     return action == "direct" ? L"直连" : action == "block" ? L"拦截" : L"代理";
@@ -767,38 +814,75 @@ static std::wstring FormatPolicyConditions(const Settings::Policy& p) {
     add(L"[IP]", p.ips);
     return out.empty() ? L"（无匹配条件）" : out;
 }
-static void RefreshSourceList() {
+static void SyncSourceControls(bool resetCombo = true) {
+    if (!intervalCombo || !btnUpdateOne) return;
+    const bool online = selectedSource >= 0 && selectedSource < (int)sources.size() && sources[selectedSource].kind == "https";
+    const bool editable = online && !busy && updatingSource < 0;
+    ShowWindow(intervalCombo, activeTab == 1 && online ? SW_SHOW : SW_HIDE);
+    ShowWindow(btnUpdateOne, activeTab == 1 && online ? SW_SHOW : SW_HIDE);
+    EnableWindow(intervalCombo, editable);
+    EnableWindow(btnUpdateOne, editable && !previewMode && !sourceStates[selectedSource].Pending(sources[selectedSource]));
+    if (online && resetCombo) subui::SelectInterval(intervalCombo, sources[selectedSource].refreshMinutes);
+    if (activeTab == 1) InvalidateRect(mainWindow, &layout.cardUsage, FALSE);
+    else InvalidateRect(mainWindow, &layout.sideUsage, FALSE);
+}
+static void UpdateScheduleLabel(int row) {
+    auto label = subui::ScheduleLabel(sources[row], sourceStates[row], row == updatingSource);
+    SetCell(sourceList, row, 5, label);
+}
+static void ChangeInterval() {
+    if (selectedSource < 0 || updatingSource >= 0 || sources[selectedSource].kind != "https") return;
+    int index = (int)SendMessageW(intervalCombo, CB_GETCURSEL, 0, 0);
+    if (index < 0) return;
+    unsigned minutes = (unsigned)SendMessageW(intervalCombo, CB_GETITEMDATA, index, 0);
+    auto& source = sources[selectedSource];
+    const bool custom = minutes == sub::MaxMinutes + 1;
+    if (custom) minutes = subui::CustomInterval(mainWindow, fonts, currentDpi, source.refreshMinutes);
+    if (sub::ValidInterval(minutes)) source.refreshMinutes = minutes;
+    UpdateScheduleLabel(selectedSource);
+    SyncSourceControls(custom);
+}
+static void RefreshSourceSummary() {
     sourceSummaryText = std::to_wstring(sources.size()) + L" 个来源";
-    if (!sources.empty()) {
-        try { sourceSummaryText += L" · " + std::to_wstring(NodeNames(MergeSources(sources)).size()) + L" 个节点"; }
-        catch (...) {}
-    }
+    if (!sources.empty()) sourceSummaryText += L" · " + std::to_wstring(nodeCatalog.keys.size()) + L" 个节点";
+    if (mainWindow && activeTab == 1) InvalidateRect(mainWindow, &layout.cardSources, FALSE);
+}
+static void RefreshQuotaRow(int i) {
+    const auto info = nodeCatalog.UsageAt(sources, i);
+    const bool online = sources[i].kind == "https";
+    SetCell(sourceList, i, 2, std::to_wstring(nodeCatalog.counts[i]));
+    SetCell(sourceList, i, 3, online ? subui::Quota(info) : L"—");
+    SetCell(sourceList, i, 4, online ? subui::Expires(info) : L"—");
+}
+static void RefreshSourceList(int selection) {
+    RefreshSourceSummary();
     if (!sourceList) return;
-    SendMessageW(sourceList, WM_SETREDRAW, FALSE, 0);
+    syncingSources = true;
+    if (activeTab == 1) SendMessageW(sourceList, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(sourceList);
     for (int i = 0; i < (int)sources.size(); ++i) {
         const auto& src = sources[i];
         auto name = Wide(src.name);
         LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = i; item.pszText = name.data();
         ListView_InsertItem(sourceList, &item);
-        SetCell(sourceList, i, 1, src.kind == "file" ? L"节点文件" : L"HTTPS 订阅");
-        std::wstring cnt = L"0";
-        try { cnt = std::to_wstring(NodeNames(src.body).size()); } catch (...) {}
-        SetCell(sourceList, i, 2, cnt);
-        auto loc = Wide(src.location);
-        if (src.kind == "https") {
-            auto q = loc.find(L'?'); if (q != std::wstring::npos) loc = loc.substr(0, q) + L"?***";
-        }
-        SetCell(sourceList, i, 3, loc);
+        SetCell(sourceList, i, 1, src.kind == "file" ? L"文件" : L"HTTPS");
+        RefreshQuotaRow(i);
+        UpdateScheduleLabel(i);
     }
-    SendMessageW(sourceList, WM_SETREDRAW, TRUE, 0);
+    selectedSource = sources.empty() ? -1 : std::clamp(selection, 0, (int)sources.size() - 1);
+    if (selectedSource >= 0) {
+        ListView_SetItemState(sourceList, selectedSource, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(sourceList, selectedSource, FALSE);
+    }
+    if (activeTab == 1) SendMessageW(sourceList, WM_SETREDRAW, TRUE, 0);
+    syncingSources = false;
+    ResizeSourceColumns();
+    SyncSourceControls();
     InvalidateRect(sourceList, nullptr, TRUE);
-    if (mainWindow && activeTab == 1) InvalidateRect(mainWindow, &layout.cardSources, FALSE);
 }
 static void RefreshPolicies(int selection = -1) {
-    SendMessageW(policyList, WM_SETREDRAW, FALSE, 0);
+    if (activeTab == 0) SendMessageW(policyList, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(policyList);
-    Settings settings; settings.sources = sources;
     for (size_t i = 0; i < policies.size(); ++i) {
         auto number = std::to_wstring(i + 1);
         LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = (int)i; item.pszText = number.data();
@@ -806,14 +890,15 @@ static void RefreshPolicies(int selection = -1) {
         const auto& p = policies[i];
         SetCell(policyList, (int)i, 1, Wide(p.name));
         SetCell(policyList, (int)i, 2, ActionLabel(p.action));
-        SetCell(policyList, (int)i, 3, p.action != "proxy" ? L"—" : p.node.empty() ? L"默认节点" : NodeLabel(settings, p.node));
+        SetCell(policyList, (int)i, 3, p.action != "proxy" ? L"—" : p.node.empty() ? L"默认节点"
+            : nodeCatalog.Label(p.node) + (nodeCatalog.labels.count(p.node) ? L"" : L"（已不存在）"));
         SetCell(policyList, (int)i, 4, FormatPolicyConditions(p));
     }
     if (selection >= 0 && selection < (int)policies.size()) {
         ListView_SetItemState(policyList, selection, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         ListView_EnsureVisible(policyList, selection, FALSE);
     }
-    SendMessageW(policyList, WM_SETREDRAW, TRUE, 0);
+    if (activeTab == 0) SendMessageW(policyList, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(policyList, nullptr, TRUE);
     if (mainWindow && activeTab == 0) InvalidateRect(mainWindow, &layout.pageHeader, FALSE);
 }
@@ -826,9 +911,55 @@ static void MovePolicy(int from, int to) {
 }
 static bool Installed() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
+    if (!scm) WinError(GetLastError(), "Query service manager");
     SC_HANDLE svc = OpenServiceW(scm, ServiceName, SERVICE_QUERY_STATUS);
-    if (svc) CloseServiceHandle(svc); CloseServiceHandle(scm); return svc != nullptr;
+    auto error = svc ? ERROR_SUCCESS : GetLastError();
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    if (error != ERROR_SERVICE_DOES_NOT_EXIST) Check(error, "Query installed service");
+    return svc != nullptr;
+}
+static void SetSources(Settings& settings, bool fromDisk = false) {
+    auto catalog = IndexSources(settings.sources);
+    std::vector<subui::SourceState> next;
+    int selection = -1, changed = -1, firstOnline = -1;
+    for (int i = 0; i < (int)settings.sources.size(); ++i) {
+        const auto& src = settings.sources[i];
+        if (firstOnline < 0 && src.kind == "https") firstOnline = i;
+        auto& state = next.emplace_back();
+        if (fromDisk) { state.saved = true; state.savedMinutes = src.refreshMinutes; }
+        for (int j = 0; j < (int)sources.size(); ++j) {
+            const auto& old = sources[j];
+            if (old.id != src.id) continue;
+            if (j == selectedSource) selection = i;
+            if (!fromDisk && old.location == src.location && old.kind == src.kind && old.name == src.name
+                && old.updatedAt == src.updatedAt && old.body == src.body && old.usage == src.usage) state = sourceStates[j];
+            break;
+        }
+        if (!state.saved) changed = i;
+    }
+    if (changed >= 0) selection = changed;
+    if (selection < 0 && !settings.selected.empty()) {
+        auto chosen = std::find(catalog.keys.begin(), catalog.keys.end(), settings.selected);
+        if (chosen != catalog.keys.end()) {
+            auto offset = (size_t)(chosen - catalog.keys.begin());
+            for (int i = 0; i < (int)settings.sources.size(); ++i) {
+                if (offset < catalog.counts[i]) {
+                    if (settings.sources[i].kind == "https") selection = i;
+                    break;
+                }
+                offset -= catalog.counts[i];
+            }
+        }
+    }
+    if (selection < 0) selection = firstOnline;
+    nodeCatalog = std::move(catalog);
+    sourceStates = std::move(next);
+    sources = std::move(settings.sources);
+    lastLogPath.clear();
+    RefreshSourceList(selection);
+    PopulateNodes(nodeCombo, settings.selected);
+    RefreshPolicies();
 }
 static void Fill() {
     auto s = ReadSettings(profile);
@@ -841,37 +972,47 @@ static void Fill() {
         source.location = s.subscription; source.body = ReadSecret(profile / L"subscription.dat");
         s.sources.push_back(std::move(source));
     }
-    sources = s.sources;
-    RefreshSourceList();
-    policies = s.policies;
-    RefreshPolicies();
-    PopulateNodes(nodeCombo, s, s.selected);
+    policies = std::move(s.policies);
+    SetSources(s, true);
     SendMessageW(defaultActionCombo, CB_SETCURSEL,
         defaultAction == "block" ? 1 : defaultAction == "proxy" ? 2 : 0, 0);
     SendMessageW(connectionLogCheck, BM_SETCHECK, s.connectionLogging ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(ipv6Check, BM_SETCHECK, s.ipv6Enabled ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 static void State() {
+    if (previewMode) return;
     auto s = ServiceState();
     try { s += GuardPresent() ? L" · 持久保护已登记" : L" · 未启用系统保护"; }
     catch (...) { s += L" · 无法查询过滤规则"; }
-    SetStatusDisplay(s);
+    if (s != statusText) SetStatusDisplay(s);
 }
 static HICON MakeTrayIcon(bool running) {
     return ui::CreateShieldIcon(32, true, running);
 }
 static void UpdateTray() {
-    auto state = ServiceState();
-    bool running = state.find(L"服务运行中") == 0 && TunLuid() != 0;
+    static std::wstring lastTip;
+    bool running = statusTone == 1;
+    auto tip = std::wstring(L"FolderProxy · ") + statusText;
+    if (selectedSource >= 0 && sources[selectedSource].kind == "https") {
+        auto info = nodeCatalog.UsageAt(sources, selectedSource);
+        if (info.Left() || info.expire) {
+            tip += L"\n所选订阅";
+            if (info.Left()) tip += L" · 剩余 " + subui::Quota(info);
+            if (info.expire) tip += *info.expire ? L" · " + sub::Date(*info.expire) + L" 到期" : L" · 无固定期限";
+        }
+    }
+    if (std::any_of(sourceStates.begin(), sourceStates.end(), [](const auto& s) { return s.retry.failures > 0; }))
+        tip += L"\n有订阅更新失败，请查看“订阅与节点”";
+    if (trayAdded && trayRunning == running && tip == lastTip) return;
     if (trayIcon && trayRunning != running) { DestroyIcon(trayIcon); trayIcon = nullptr; }
     trayRunning = running;
     if (!trayIcon) trayIcon = MakeTrayIcon(running);
     NOTIFYICONDATAW data{sizeof(data)}; data.hWnd = mainWindow; data.uID = 1;
-    data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE; data.uCallbackMessage = WM_TRAY; data.hIcon = trayIcon;
-    auto tip = std::wstring(L"FolderProxy · ") + state;
+    data.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_MESSAGE; data.uCallbackMessage = WM_TRAY; data.hIcon = trayIcon;
     wcsncpy_s(data.szTip, tip.c_str(), _TRUNCATE);
-    if (trayAdded) Shell_NotifyIconW(NIM_MODIFY, &data);
-    else if (Shell_NotifyIconW(NIM_ADD, &data)) { trayAdded = true; data.uVersion = NOTIFYICON_VERSION_4; Shell_NotifyIconW(NIM_SETVERSION, &data); }
+    if (trayAdded && !Shell_NotifyIconW(NIM_MODIFY, &data)) trayAdded = false;
+    if (!trayAdded && Shell_NotifyIconW(NIM_ADD, &data)) { trayAdded = true; data.uVersion = NOTIFYICON_VERSION_4; Shell_NotifyIconW(NIM_SETVERSION, &data); }
+    lastTip = std::move(tip);
 }
 static void RemoveTray() {
     if (trayAdded) { NOTIFYICONDATAW data{sizeof(data)}; data.hWnd = mainWindow; data.uID = 1; Shell_NotifyIconW(NIM_DELETE, &data); trayAdded = false; }
@@ -879,60 +1020,157 @@ static void RemoveTray() {
 }
 static void TrayMenu() {
     HMENU menu = CreatePopupMenu(); if (!menu) return;
+    const UINT unavailable = (busy || updatingSource >= 0) ? MF_GRAYED : 0;
     AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, L"打开设置");
-    AppendMenuW(menu, MF_STRING | (busy ? MF_GRAYED : 0), ID_TRAY_RESTART, L"重启代理服务");
-    AppendMenuW(menu, MF_STRING | (busy ? MF_GRAYED : 0), ID_TRAY_RESTORE, L"恢复联网并卸载服务…");
+    AppendMenuW(menu, MF_STRING | unavailable, ID_TRAY_RESTART, L"重启代理服务");
+    AppendMenuW(menu, MF_STRING | unavailable, ID_TRAY_RESTORE, L"恢复联网并卸载服务…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出界面（服务继续运行）");
+    AppendMenuW(menu, MF_STRING | unavailable, ID_TRAY_EXIT, L"退出界面（服务继续运行）");
     POINT pt{}; GetCursorPos(&pt); SetForegroundWindow(mainWindow);
     TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, mainWindow, nullptr);
     DestroyMenu(menu);
 }
-static void Task(std::function<std::wstring()> work) {
-    if (busy) return; busy = true;
+static void Task(std::function<std::wstring()> work, bool reload = false, bool install = false) {
+    if (busy || previewMode || updatingSource >= 0) return;
+    pendingTask = std::async(std::launch::async, std::move(work));
+    reloadOnSuccess = reload;
+    installedOnSuccess = install;
+    busy = true;
     for (HWND h : actions) EnableWindow(h, FALSE);
     SetStatusDisplay(L"处理中，请稍候……");
     InvalidateRect(mainWindow, nullptr, FALSE);
-    std::thread([work] {
-        auto message = std::make_unique<std::wstring>();
-        try { *message = work(); }
-        catch (const std::exception& e) { *message = L"操作失败：" + Wide(e.what()); }
-        PostMessageW(mainWindow, WM_TASK_DONE, 0, (LPARAM)message.release());
-    }).detach();
+    SetTimer(mainWindow, 2, 100, nullptr);
 }
-static void Save(const Settings& s, bool refresh, bool applyService = true) {
-    auto chosen = s;
-    auto body = ResolveSources(chosen, profile, refresh);
-    auto names = NodeNames(body);
-    if (chosen.selected.empty()) chosen.selected = names.front();
-    if (std::find(names.begin(), names.end(), chosen.selected) == names.end())
-        throw std::runtime_error("The selected node is missing from this subscription; keep the old profile and select a new node explicitly");
-    auto config = MakeConfig(chosen, body);
-    ValidateConfig(profile, config);
-    // Upgrade before changing the profile: an older service cannot parse the new schema.
-    bool updateService = Installed();
-    if (updateService) PrepareServiceUpdate();
-    SaveSettings(profile, chosen);
-    WriteSecret(profile / L"subscription.dat", body);
-    WriteFile(profile / L"config.yaml", config);
-    if (applyService && updateService) RestartService();
+static void FinishTask(HWND hwnd) {
+    if (!pendingTask.valid() || pendingTask.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+    KillTimer(hwnd, 2);
+    std::wstring message;
+    bool ok = false;
+    try {
+        message = pendingTask.get();
+        ok = true;
+        if (installedOnSuccess) profile = DataDir();
+        if (reloadOnSuccess) Fill();
+    } catch (const std::exception& e) {
+        message = (ok ? L"操作已完成，但重新读取配置失败：" : L"操作失败：") + DisplayText(e.what());
+        ok = false;
+    }
+    busy = false;
+    for (HWND h : actions) EnableWindow(h, TRUE);
+    SyncSourceControls();
+    State(); UpdateTray();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    MessageBoxW(hwnd, message.c_str(), L"FolderProxy", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
 }
-static void AddFolder(HWND owner, HWND target) {
+static void Save(bool refresh, bool install = false) {
+    Task([settings = Gather(), dir = profile, refresh, install]() mutable -> std::wstring {
+        ApplyProfile(dir, std::move(settings), refresh, install);
+        if (install) return L"已安装服务与持久/启动期过滤规则。\n请等待 TUN 就绪，并按 README 验收后再依赖该保护。";
+        if (refresh) return L"所有来源已重新读取，规则已校验并保存。";
+        return L"配置已保存。已安装服务时，请等待 TUN 重新就绪。";
+    }, true, install);
+}
+static int FindDueSource(uint64_t now) {
+    int chosen = -1;
+    uint64_t earliest = UINT64_MAX;
+    for (int i = 0; i < (int)sources.size(); ++i) {
+        auto due = sourceStates[i].Due(sources[i], now);
+        if (due && due <= now && due < earliest) { chosen = i; earliest = due; }
+    }
+    return chosen;
+}
+static void SetUpdating(int index) {
+    int old = updatingSource;
+    updatingSource = index;
+    // Keep browsing, filtering and editing drafts available during the download.
+    for (HWND control : {btnRefresh, btnSources, btnSave, btnInstall, btnRemove, btnRecover})
+        EnableWindow(control, index < 0 && (!previewMode || control == btnSources));
+    if (index >= 0) UpdateScheduleLabel(index);
+    else if (old >= 0) UpdateScheduleLabel(old);
+    SyncSourceControls(false);
+}
+static void BeginSourceUpdate(int index, bool automatic) {
+    if (previewMode || busy || updatingSource >= 0 || index < 0 || index >= (int)sources.size()) return;
+    const auto& src = sources[index];
+    if (src.kind != "https" || sourceStates[index].Pending(src)) return;
+    try {
+        pendingSource = std::async(std::launch::async, [dir = profile, saved = src, index, candidate = nodeCatalog]() mutable {
+            return RefreshSavedSource(dir, saved, std::move(candidate), index);
+        });
+        automaticUpdate = automatic;
+        SetUpdating(index);
+        SetTimer(mainWindow, 2, 100, nullptr); // The status timer also polls if this fails.
+    } catch (const std::exception&) {
+        sourceStates[index].retry.Failed(src.refreshMinutes, sub::Now());
+        UpdateScheduleLabel(index);
+        SyncSourceControls(false);
+        if (!automatic) throw;
+    }
+}
+static void FinishSourceUpdate() {
+    if (updatingSource < 0 || !pendingSource.valid() || !IsWindowEnabled(mainWindow) || policyDragging
+        || SendMessageW(nodeCombo, CB_GETDROPPEDSTATE, 0, 0)
+        || pendingSource.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+    KillTimer(mainWindow, 2);
+    const int index = updatingSource;
+    std::wstring failure;
+    try {
+        auto result = pendingSource.get();
+        const bool nodesChanged = result.catalog.keys != nodeCatalog.keys;
+        sources[index] = std::move(result.source);
+        nodeCatalog = std::move(result.catalog);
+        if (nodesChanged) {
+            // Do not reload settings: the default node, policy editor and interval
+            // drafts may have changed since the timer fired.
+            auto chosen = ChosenNode(nodeCombo);
+            PopulateNodes(nodeCombo, chosen);
+            RefreshPolicies(ListView_GetNextItem(policyList, -1, LVNI_SELECTED));
+            RefreshSourceSummary();
+            lastLogPath.clear();
+        }
+        sourceStates[index].retry = {};
+        // A refresh must not jump back to the selected row while the user scrolls.
+        RefreshQuotaRow(index);
+    } catch (const std::exception& e) {
+        sourceStates[index].retry.Failed(sources[index].refreshMinutes, sub::Now());
+        failure = DisplayText(e.what());
+    }
+    SetUpdating(-1);
+    if (!automaticUpdate && !failure.empty()) MessageBoxW(mainWindow, failure.c_str(), L"订阅更新失败", MB_OK | MB_ICONWARNING);
+}
+static void TickSubscriptions(HWND hwnd) {
+    if (previewMode || busy || updatingSource >= 0 || !IsWindowEnabled(hwnd) || policyDragging
+        || SendMessageW(intervalCombo, CB_GETDROPPEDSTATE, 0, 0)) return;
+    auto now = sub::Now();
+    static uint64_t lastMinute{};
+    if (IsWindowVisible(hwnd) && !IsIconic(hwnd) && lastMinute != now / 60) {
+        lastMinute = now / 60;
+        if (activeTab == 1) {
+            InvalidateRect(hwnd, &layout.cardUsage, FALSE);
+            InvalidateRect(sourceList, nullptr, FALSE);
+        } else if (ShowUsageSummary()) InvalidateRect(hwnd, &layout.sideUsage, FALSE);
+    }
+    int due = FindDueSource(now);
+    if (due >= 0) BeginSourceUpdate(due, true);
+}
+static std::wstring PickFolder(HWND owner) {
     IFileDialog* dlg{};
     HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
-    if (FAILED(hr)) return;
+    if (FAILED(hr)) WinError(hr, "Open folder chooser");
+    std::wstring result;
     DWORD flags{}; dlg->GetOptions(&flags);
     dlg->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
     dlg->SetTitle(L"选择程序文件夹");
     if (SUCCEEDED(dlg->Show(owner))) {
         IShellItem* item{}; dlg->GetResult(&item); PWSTR name{};
         if (item && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &name))) {
-            auto value = Text(target); if (!value.empty()) value += L"\r\n"; value += name;
-            SetWindowTextW(target, value.c_str()); CoTaskMemFree(name);
+            result = name;
+            CoTaskMemFree(name);
         }
         if (item) item->Release();
     }
     dlg->Release();
+    return result;
 }
 
 // ============================================================================
@@ -970,13 +1208,12 @@ static void StoreConditionInput(PolicyEditor& e) {
     auto lines = Lines(e.input);
     if (lines.empty()) return;
     int type = (int)SendMessageW(e.type, CB_GETCURSEL, 0, 0);
-    if (e.editing >= 0) {
-        e.conditions.erase(e.conditions.begin() + e.editing);
-        int index = e.editing;
-        for (const auto& line : lines) e.conditions.insert(e.conditions.begin() + index++, {type, line});
-    } else {
-        for (const auto& line : lines) e.conditions.push_back({type, line});
-    }
+    if (type < 0 || type > 3) throw std::runtime_error("请选择条件类型");
+    std::vector<PolicyEditor::Condition> added;
+    added.reserve(lines.size());
+    for (auto& line : lines) added.push_back({type, std::move(line)});
+    auto position = e.editing < 0 ? e.conditions.end() : e.conditions.erase(e.conditions.begin() + e.editing);
+    e.conditions.insert(position, std::make_move_iterator(added.begin()), std::make_move_iterator(added.end()));
     ResetConditionInput(e); RefreshConditions(e);
 }
 static void PaintPolicyEditor(HWND hwnd, PolicyEditor& e) {
@@ -1055,8 +1292,7 @@ static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             HWND child = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd, (HMENU)(INT_PTR)id, instance, nullptr);
             SendMessageW(child, WM_SETFONT, (WPARAM)fonts.body, TRUE);
             SetWindowTheme(child, L"Explorer", nullptr);
-            SendMessageW(child, CB_SETITEMHEIGHT, (WPARAM)-1, S(28));
-            SendMessageW(child, CB_SETITEMHEIGHT, 0, S(24));
+            ui::StyleCombo(child, currentDpi);
             return child;
         };
 
@@ -1073,8 +1309,7 @@ static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 
         e->node = makeCombo(CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0,
                             M + P, e->cardBasic.top + S(128), (e->cardBasic.right - e->cardBasic.left) - P * 2, S(260));
-        auto selected = e->value.node.empty() ? ChosenNode(nodeCombo) : e->value.node;
-        PopulateNodes(e->node, Gather(), selected);
+        PopulateNodes(e->node, e->value.node, true);
         EnableWindow(e->node, SendMessageW(e->action, CB_GETCURSEL, 0, 0) == 0);
 
         // Card 2 top-right buttons
@@ -1187,9 +1422,18 @@ static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             case ID_EDITOR_ACTION:
                 if (HIWORD(wp) == CBN_SELCHANGE) EnableWindow(e->node, SendMessageW(e->action, CB_GETCURSEL, 0, 0) == 0);
                 break;
-            case ID_POLICY_EDITOR_PICK:
-                ResetConditionInput(*e); SendMessageW(e->type, CB_SETCURSEL, 0, 0);
-                AddFolder(hwnd, e->input); if (!Text(e->input).empty()) StoreConditionInput(*e); break;
+            case ID_POLICY_EDITOR_PICK: {
+                auto folder = PickFolder(hwnd);
+                if (folder.empty()) break; // Cancel preserves any draft and the current edit selection.
+                if (e->editing < 0 || SendMessageW(e->type, CB_GETCURSEL, 0, 0) != 0) {
+                    StoreConditionInput(*e);
+                    ResetConditionInput(*e);
+                }
+                SendMessageW(e->type, CB_SETCURSEL, 0, 0);
+                SetWindowTextW(e->input, folder.c_str());
+                StoreConditionInput(*e);
+                break;
+            }
             case ID_CONDITION_NEW: ResetConditionInput(*e); SetFocus(e->input); break;
             case ID_CONDITION_ADD: StoreConditionInput(*e); break;
             case ID_CONDITION_DELETE: {
@@ -1213,14 +1457,13 @@ static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                 }
                 for (const auto& c : e->conditions)
                     (c.type == 0 ? value.folders : c.type == 1 ? value.suffixes : c.type == 2 ? value.keywords : value.ips).push_back(c.value);
-                auto settings = Gather(); settings.policies = {value};
-                MakeConfig(settings, CachedBody(settings));
+                ValidatePolicy(value);
                 e->value = std::move(value); e->accepted = true; DestroyWindow(hwnd); break;
             }
             case IDCANCEL:
             case ID_POLICY_EDITOR_CANCEL: DestroyWindow(hwnd); break;
             }
-        } catch (const std::exception& ex) { MessageBoxW(hwnd, Wide(ex.what()).c_str(), L"配置未保存", MB_OK | MB_ICONERROR); }
+        } catch (const std::exception& ex) { MessageBoxW(hwnd, DisplayText(ex.what()).c_str(), L"配置未保存", MB_OK | MB_ICONERROR); }
         return 0;
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
     }
@@ -1229,7 +1472,7 @@ static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 static void EditPolicy(int index) {
     PolicyEditor editor;
     if (index >= 0) editor.value = policies[index];
-    else { editor.value.name = Utf8(L"新配置"); editor.value.action = "proxy"; }
+    else { editor.value.name = Utf8(L"新配置"); editor.value.action = "proxy"; editor.value.node = ChosenNode(nodeCombo); }
     auto instance = (HINSTANCE)GetWindowLongPtrW(mainWindow, GWLP_HINSTANCE);
     WNDCLASSW cls{}; cls.lpfnWndProc = PolicyEditorProc; cls.hInstance = instance;
     cls.lpszClassName = L"FolderProxyPolicyEditor"; cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -1318,7 +1561,7 @@ static LRESULT CALLBACK NetworkListEditorProc(HWND hwnd, UINT msg, WPARAM wp, LP
                 } else fakeIpExclusions = NormalizeFakeIpExclusions(Lines(editor->input));
                 DestroyWindow(hwnd);
             } catch (const std::exception& e) {
-                MessageBoxW(hwnd, Wide(e.what()).c_str(), editor->lan ? L"专网直连" : L"fake-IP 排除项", MB_OK | MB_ICONWARNING);
+                MessageBoxW(hwnd, DisplayText(e.what()).c_str(), editor->lan ? L"专网直连" : L"fake-IP 排除项", MB_OK | MB_ICONWARNING);
             }
             return 0;
         }
@@ -1371,9 +1614,10 @@ static fs::path ActiveLogPath(bool& isServiceLog) {
     isServiceLog = (filterSel == 6);
     const wchar_t* file = isServiceLog ? L"service.log" : L"core.log";
     fs::path p = profile / file;
-    if (!previewMode && !fs::exists(p) && profile != DataDir()) {
+    std::error_code ec;
+    if (!previewMode && !fs::exists(p, ec) && profile != DataDir()) {
         fs::path dp = DataDir() / file;
-        if (fs::exists(dp)) return dp;
+        if (fs::exists(dp, ec)) return dp;
     }
     return p;
 }
@@ -1402,19 +1646,9 @@ static void ApplyLogFilter() {
         if (ok) filteredLogIdx.push_back(i);
     }
 
-    SendMessageW(logList, WM_SETREDRAW, FALSE, 0);
-    ListView_DeleteAllItems(logList);
-    for (size_t row = 0; row < filteredLogIdx.size(); ++row) {
-        const auto& e = allLogEntries[filteredLogIdx[row]];
-        std::wstring t = e.time;
-        LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = (int)row; item.pszText = t.data();
-        ListView_InsertItem(logList, &item);
-        SetCell(logList, (int)row, 1, e.proto);
-        SetCell(logList, (int)row, 2, e.target);
-        SetCell(logList, (int)row, 3, e.rule);
-        SetCell(logList, (int)row, 4, e.outbound);
-    }
-    SendMessageW(logList, WM_SETREDRAW, TRUE, 0);
+    // LVS_OWNERDATA asks for visible cells only, including while typing a filter.
+    ListView_SetItemState(logList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_SetItemCountEx(logList, (int)filteredLogIdx.size(), LVSICF_NOSCROLL);
     InvalidateRect(logList, nullptr, TRUE);
     if (mainWindow && activeTab == 3) InvalidateRect(mainWindow, &layout.pageHeader, FALSE);
 }
@@ -1425,15 +1659,11 @@ static void RefreshLogs(bool force) {
     auto stamp = logview::GetStamp(path);
     logFileExists = stamp.exists;
     std::wstring key = path.wstring();
-    ULONGLONG& offset = logViewOffsets[key];
-    // Reset view offset automatically if file rotated or shrank
-    if (!stamp.exists || stamp.size < offset) offset = 0;
+    const auto offset = logview::ViewStart(logViewOffsets[key], stamp);
     if (!force && path == lastLogPath && stamp == lastLogStamp) return;
     lastLogPath = path;
     lastLogStamp = stamp;
-    Settings s;
-    s.sources = sources;
-    allLogEntries = stamp.exists ? logview::LoadEntries(path, isService, s, 800, offset) : std::vector<logview::Entry>{};
+    allLogEntries = stamp.exists ? logview::LoadEntries(path, isService, nodeCatalog, 800, offset) : std::vector<logview::Entry>{};
     ApplyLogFilter();
 }
 
@@ -1441,14 +1671,14 @@ static void ClearLogView() {
     bool isService = false;
     fs::path path = ActiveLogPath(isService);
     auto stamp = logview::GetStamp(path);
-    logViewOffsets[path.wstring()] = stamp.exists ? stamp.size : 0;
+    logViewOffsets[path.wstring()] = stamp;
     RefreshLogs(true);
 }
 
 static void RestoreLogHistory() {
     bool isService = false;
     fs::path path = ActiveLogPath(isService);
-    logViewOffsets[path.wstring()] = 0;
+    logViewOffsets.erase(path.wstring());
     RefreshLogs(true);
 }
 
@@ -1463,7 +1693,7 @@ static void ClearLogDisk(HWND hwnd) {
         MessageBoxW(hwnd, (L"无法清空日志文件：" + err).c_str(), L"清空失败", MB_OK | MB_ICONERROR);
         return;
     }
-    logViewOffsets[path.wstring()] = 0;
+    logViewOffsets.erase(path.wstring());
     RefreshLogs(true);
 }
 
@@ -1471,7 +1701,7 @@ static void ShowLogClearMenu(HWND hwnd, POINT screenPt) {
     bool isService = false;
     fs::path path = ActiveLogPath(isService);
     ULONGLONG offset = 0;
-    if (auto it = logViewOffsets.find(path.wstring()); it != logViewOffsets.end()) offset = it->second;
+    if (auto it = logViewOffsets.find(path.wstring()); it != logViewOffsets.end()) offset = it->second.size;
 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -1484,17 +1714,19 @@ static void ShowLogClearMenu(HWND hwnd, POINT screenPt) {
     DestroyMenu(menu);
 }
 
-static void CopyTextToClipboard(HWND owner, const std::wstring& text) {
-    if (!OpenClipboard(owner)) return;
-    EmptyClipboard();
+static bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
     size_t bytes = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-    if (mem) {
-        void* dst = GlobalLock(mem);
-        if (dst) { std::memcpy(dst, text.c_str(), bytes); GlobalUnlock(mem); }
-        SetClipboardData(CF_UNICODETEXT, mem);
-    }
+    if (!mem) return false;
+    void* dst = GlobalLock(mem);
+    if (!dst) { GlobalFree(mem); return false; }
+    std::memcpy(dst, text.c_str(), bytes);
+    GlobalUnlock(mem);
+    if (!OpenClipboard(owner)) { GlobalFree(mem); return false; }
+    bool ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem);
     CloseClipboard();
+    if (!ok) GlobalFree(mem);
+    return ok;
 }
 
 struct LogDetailDialog {
@@ -1616,8 +1848,8 @@ static LRESULT CALLBACK LogDetailProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return (LRESULT)brushCard;
     case WM_COMMAND:
         if (LOWORD(wp) == ID_LOG_DETAIL_COPY) {
-            CopyTextToClipboard(hwnd, d->entry.raw);
-            SetWindowTextW(d->copyBtn, L"已复制到剪贴板");
+            auto copied = CopyTextToClipboard(hwnd, d->entry.raw);
+            SetWindowTextW(d->copyBtn, copied ? L"已复制到剪贴板" : L"复制失败，请重试");
             InvalidateRect(d->copyBtn, nullptr, FALSE);
             return 0;
         }
@@ -1660,6 +1892,7 @@ static int HitTestSidebar(POINT pt) {
         if (PtInRect(&layout.navRect[i], pt)) return i;
     }
     if (PtInRect(&layout.sideStatusCard, pt)) return 4;
+    if (ShowUsageSummary() && PtInRect(&layout.sideUsage, pt)) return 5;
     return -1;
 }
 
@@ -1744,6 +1977,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int hit = HitTestSidebar(pt);
         if (hit >= 0 && hit <= 3) { SelectTab(hit); return 0; }
         if (hit == 4) { SelectTab(2); return 0; }
+        if (hit == 5) { SelectTab(1); return 0; }
         break;
     }
     case WM_MOUSELEAVE:
@@ -1755,6 +1989,15 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_NOTIFY: {
         auto* notification = (NMHDR*)lp;
+        if (notification->code == LVN_GETEMPTYMARKUP && (notification->hwndFrom == sourceList
+            || notification->hwndFrom == policyList || notification->hwndFrom == logList)) {
+            auto& markup = *reinterpret_cast<NMLVEMPTYMARKUP*>(lp);
+            markup.dwFlags = EMF_CENTERED;
+            wcscpy_s(markup.szMarkup, notification->hwndFrom == sourceList ? L"还没有来源。点击“管理来源”添加订阅或节点文件。"
+                : notification->hwndFrom == policyList ? L"暂无分流策略。点击“新增策略”创建第一条策略。"
+                : L"没有符合当前条件的日志");
+            return TRUE;
+        }
         if (notification->hwndFrom == policyList) {
             if (notification->code == NM_CUSTOMDRAW) {
                 auto* cd = (NMLVCUSTOMDRAW*)lp;
@@ -1793,28 +2036,56 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (notification->hwndFrom == sourceList) {
-            if (notification->code == NM_CUSTOMDRAW) {
+            if (notification->code == LVN_ITEMCHANGED && !syncingSources) {
+                auto* change = reinterpret_cast<NMLISTVIEW*>(lp);
+                if ((change->uOldState ^ change->uNewState) & LVIS_SELECTED) {
+                    selectedSource = ListView_GetNextItem(sourceList, -1, LVNI_SELECTED);
+                    SyncSourceControls();
+                }
+            } else if (notification->code == NM_CUSTOMDRAW) {
                 auto* cd = (NMLVCUSTOMDRAW*)lp;
                 if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                    if ((int)cd->nmcd.dwItemSpec == selectedSource) cd->nmcd.uItemState &= ~CDIS_SELECTED;
+                    return CDRF_NOTIFYSUBITEMDRAW;
+                }
                 if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
                     int row = (int)cd->nmcd.dwItemSpec;
-                    cd->clrTextBk = (row % 2 == 1) ? ui::kRowAlt : ui::kCard;
-                    if (cd->iSubItem == 1 && row >= 0 && row < (int)sources.size()) {
-                        cd->clrText = sources[row].kind == "file" ? RGB(4, 120, 87) : ui::kAccentDark;
-                    } else if (cd->iSubItem == 3) {
-                        cd->clrText = ui::kTextMuted;
-                    } else {
-                        cd->clrText = ui::kTextPrimary;
+                    cd->clrTextBk = row == selectedSource ? RGB(229, 240, 255) : (row % 2 == 1) ? ui::kRowAlt : ui::kCard;
+                    cd->clrText = ui::kTextPrimary;
+                    if (row >= 0 && row < (int)sources.size()) {
+                        bool online = sources[row].kind == "https";
+                        const auto info = nodeCatalog.UsageAt(sources, row);
+                        if (cd->iSubItem == 1) cd->clrText = online ? ui::kAccentDark : ui::kTextMuted;
+                        else if (cd->iSubItem == 3) cd->clrText = online ? subui::QuotaColor(info) : ui::kTextMuted;
+                        else if (cd->iSubItem == 4) {
+                            auto tone = subui::ExpiryTone(info, sub::Now());
+                            cd->clrText = !online || !tone ? ui::kTextMuted : tone == 3 ? ui::kRed : tone == 2 ? ui::kAmber : ui::kTextLabel;
+                        } else if (cd->iSubItem == 5) {
+                            const auto& state = sourceStates[row];
+                            cd->clrText = row == updatingSource ? ui::kAccent : state.Pending(sources[row]) ? ui::kAmber
+                                : state.retry.failures ? ui::kRed : sources[row].refreshMinutes ? ui::kAccentDark : ui::kTextMuted;
+                        }
                     }
                     return CDRF_NEWFONT;
                 }
-            } else if (notification->code == NM_DBLCLK && !busy) {
-                PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(ID_SOURCES, BN_CLICKED), (LPARAM)btnSources);
+            } else if (notification->code == NM_DBLCLK && !busy && updatingSource < 0) {
+                PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(ID_SOURCES, BN_DBLCLK), (LPARAM)btnSources);
             }
             return 0;
         }
         if (notification->hwndFrom == logList) {
+            if (notification->code == LVN_GETDISPINFOW) {
+                auto& item = reinterpret_cast<NMLVDISPINFOW*>(lp)->item;
+                if ((item.mask & LVIF_TEXT) && item.pszText && item.cchTextMax > 0
+                    && item.iItem >= 0 && item.iItem < (int)filteredLogIdx.size()) {
+                    const auto& e = allLogEntries[filteredLogIdx[item.iItem]];
+                    const std::wstring* columns[]{&e.time, &e.proto, &e.target, &e.rule, &e.outbound};
+                    if (item.iSubItem >= 0 && item.iSubItem < (int)std::size(columns))
+                        wcsncpy_s(item.pszText, item.cchTextMax, columns[item.iSubItem]->c_str(), _TRUNCATE);
+                }
+                return 0;
+            }
             if (notification->code == NM_CUSTOMDRAW) {
                 auto* cd = (NMLVCUSTOMDRAW*)lp;
                 if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
@@ -1911,22 +2182,28 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         UpdateLayout(rc.right - rc.left, rc.bottom - rc.top);
         return 0;
     }
-    case WM_TIMER: if (!busy) { State(); UpdateTray(); if (activeTab == 3 && !logPaused) RefreshLogs(false); } return 0;
-    case WM_CLOSE: ShowWindow(hwnd, SW_HIDE); return 0;
+    case WM_TIMER:
+        if (busy) FinishTask(hwnd);
+        else if (!previewMode) {
+            FinishSourceUpdate();
+            if (wp == 1) {
+                State(); UpdateTray();
+                TickSubscriptions(hwnd);
+                if (activeTab == 3 && !logPaused && IsWindowVisible(hwnd) && !IsIconic(hwnd)) RefreshLogs(false);
+            }
+        }
+        return 0;
+    case WM_CLOSE:
+        if (previewMode || (!trayAdded && !busy && updatingSource < 0)) DestroyWindow(hwnd);
+        else if (trayAdded) ShowWindow(hwnd, SW_HIDE);
+        return 0;
     case WM_SHOW_SETTINGS: ShowSettings(hwnd); return IsWindowVisible(hwnd);
     case WM_TRAY:
+        if (previewMode || !IsWindowEnabled(hwnd)) return 0;
         if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) TrayMenu();
-        else if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) ShowSettings(hwnd);
+        else if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK || LOWORD(lp) == NIN_KEYSELECT) ShowSettings(hwnd);
         return 0;
-    case WM_DESTROY: KillTimer(hwnd, 1); RemoveTray(); PostQuitMessage(0); return 0;
-    case WM_TASK_DONE: {
-        std::unique_ptr<std::wstring> result((std::wstring*)lp);
-        busy = false; for (HWND h : actions) EnableWindow(h, TRUE);
-        if (result->rfind(L"操作失败：", 0) != 0) { try { Fill(); } catch (...) {} }
-        State();
-        InvalidateRect(hwnd, nullptr, FALSE);
-        MessageBoxW(hwnd, result->c_str(), L"FolderProxy", MB_OK | MB_ICONINFORMATION); return 0;
-    }
+    case WM_DESTROY: KillTimer(hwnd, 1); KillTimer(hwnd, 2); RemoveTray(); PostQuitMessage(0); return 0;
     case WM_COMMAND:
         if ((HWND)lp == logSearchEdit) {
             if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) {
@@ -1937,7 +2214,9 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (HIWORD(wp) == EN_CHANGE) { ApplyLogFilter(); return 0; }
         }
         if (LOWORD(wp) == ID_LOG_FILTER && HIWORD(wp) == CBN_SELCHANGE) {
-            RefreshLogs(true);
+            bool serviceLog = false;
+            if (ActiveLogPath(serviceLog) != lastLogPath) RefreshLogs(true);
+            else ApplyLogFilter();
             return 0;
         }
         if (LOWORD(wp) == ID_LOG_PAUSE) {
@@ -1956,7 +2235,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool isService = false;
             fs::path path = ActiveLogPath(isService);
             ULONGLONG offset = 0;
-            if (auto it = logViewOffsets.find(path.wstring()); it != logViewOffsets.end()) offset = it->second;
+            if (auto it = logViewOffsets.find(path.wstring()); it != logViewOffsets.end()) offset = it->second.size;
             if (offset > 0 && allLogEntries.empty()) {
                 RECT rc{}; GetWindowRect(btnLogClear, &rc);
                 ShowLogClearMenu(hwnd, {rc.left, rc.bottom + S(2)});
@@ -1971,11 +2250,17 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == ID_LOG_OPEN) {
             bool isSvc = false;
             fs::path lpth = ActiveLogPath(isSvc);
-            if (fs::exists(lpth)) ShellExecuteW(hwnd, L"open", lpth.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (logview::GetStamp(lpth).exists) ShellExecuteW(hwnd, L"open", lpth.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             else MessageBoxW(hwnd, L"当前日志文件尚未生成。\n请先启动代理服务，或在“服务与保护”页开启“记录连接明细”并保存应用。", L"连接日志", MB_OK | MB_ICONINFORMATION);
             return 0;
         }
-        if (busy) return 0;
+        if (busy || !IsWindowEnabled(hwnd)) return 0;
+        if (updatingSource >= 0 && (LOWORD(wp) == ID_SOURCES || LOWORD(wp) == ID_SAVE || LOWORD(wp) == ID_REFRESH
+            || LOWORD(wp) == ID_INSTALL || LOWORD(wp) == ID_REMOVE || LOWORD(wp) == ID_RECOVER || LOWORD(wp) == ID_TRAY_EXIT
+            || LOWORD(wp) == ID_TRAY_RESTART || LOWORD(wp) == ID_TRAY_RESTORE)) return 0;
+        if (previewMode && (LOWORD(wp) == ID_SAVE || LOWORD(wp) == ID_REFRESH || LOWORD(wp) == ID_INSTALL
+            || LOWORD(wp) == ID_RECOVER || LOWORD(wp) == ID_REMOVE || LOWORD(wp) == ID_LOGS || LOWORD(wp) == ID_UPDATE_ONE
+            || LOWORD(wp) == ID_TRAY_RESTART || LOWORD(wp) == ID_TRAY_RESTORE)) return 0;
         try {
             switch (LOWORD(wp)) {
             case ID_FAKE_IP: EditNetworkList(false); break;
@@ -1986,19 +2271,15 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (!PhysicalIpv6Available()) throw std::runtime_error("当前网络没有可用的物理 IPv6 默认路由");
                     } catch (const std::exception& e) {
                         SendMessageW(ipv6Check, BM_SETCHECK, BST_UNCHECKED, 0);
-                        auto message = std::wstring(L"IPv6 未启用：") + Wide(e.what()) + L"。设置保持关闭。";
+                        auto message = std::wstring(L"IPv6 未启用：") + DisplayText(e.what()) + L"。设置保持关闭。";
                         MessageBoxW(hwnd, message.c_str(), L"IPv6 不可用", MB_OK | MB_ICONWARNING);
                     }
                 }
                 break;
             case ID_SOURCES: {
                 auto settings = Gather();
-                if (ManageSources(hwnd, settings, fonts.body, currentDpi)) {
-                    sources = settings.sources;
-                    RefreshSourceList();
-                    PopulateNodes(nodeCombo, settings, settings.selected);
-                    RefreshPolicies();
-                }
+                if (ManageSources(hwnd, settings, nodeCatalog, currentDpi, previewMode,
+                                  HIWORD(wp) == BN_DBLCLK ? selectedSource : -1)) SetSources(settings);
                 break;
             }
             case ID_POLICY_ADD: EditPolicy(-1); break;
@@ -2018,22 +2299,16 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int index = ListView_GetNextItem(policyList, -1, LVNI_SELECTED);
                 MovePolicy(index, index + (LOWORD(wp) == ID_POLICY_UP ? -1 : 1)); break;
             }
-            case ID_REFRESH: {
-                auto s = Gather();
-                Task([s] { Save(s, true); return L"所有来源已重新读取，规则已校验并保存。"; }); break;
-            }
-            case ID_SAVE: {
-                auto s = Gather();
-                Task([s] { Save(s, false); return L"配置已保存。已安装时，后台服务会自动重启应用配置。"; }); break;
-            }
+            case ID_INTERVAL:
+                if (HIWORD(wp) == CBN_SELENDOK) ChangeInterval();
+                break;
+            case ID_UPDATE_ONE: BeginSourceUpdate(selectedSource, false); break;
+            case ID_REFRESH: Save(true); break;
+            case ID_SAVE: Save(false); break;
             case ID_INSTALL: {
                 if (MessageBoxW(hwnd, L"即将安装开机自动启动服务并启用严格外网保护。\n\n代理内核停止、崩溃或未就绪时，整机外网都会暂停；关闭此窗口不影响服务。\n\n需要恢复普通联网时，使用“解除保护并卸载服务”。现在启用？",
                     L"安装并启用", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) break;
-                auto s = Gather();
-                Task([s] {
-                    Save(s, false, false); InstallService(profile); profile = DataDir();
-                    return L"服务与持久/启动期过滤规则已安装。\n请按 README 完成节点失效、内核退出及重启验收后，再依赖该保护。";
-                }); break;
+                Save(false, true); break;
             }
             case ID_REMOVE: {
                 if (MessageBoxW(hwnd, L"这会停止后台代理、删除本程序的系统过滤规则并恢复普通直连。确定继续？",
@@ -2051,16 +2326,227 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 break;
             case ID_TRAY_EXIT: DestroyWindow(hwnd); break;
             }
-        } catch (const std::exception& e) { MessageBoxW(hwnd, Wide(e.what()).c_str(), L"FolderProxy", MB_OK | MB_ICONERROR); }
+        } catch (const std::exception& e) { MessageBoxW(hwnd, DisplayText(e.what()).c_str(), L"FolderProxy", MB_OK | MB_ICONERROR); }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
-int Gui(HINSTANCE instance, const fs::path& preview) {
+// Draw our own hidden preview into an offscreen bitmap; never read the desktop.
+// PNGs are opt-in, while the normal UI test still exercises the drawing paths.
+static void RenderPreview(const fs::path& output, const wchar_t* name) {
+    RECT client{};
+    GetClientRect(mainWindow, &client);
+    HDC dc = GetDC(mainWindow);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP frame = CreateCompatibleBitmap(dc, client.right, client.bottom);
+    ReleaseDC(mainWindow, dc);
+    if (!mem || !frame) {
+        if (mem) DeleteDC(mem);
+        if (frame) DeleteObject(frame);
+        throw std::runtime_error("Cannot allocate preview surface");
+    }
+    auto old = SelectObject(mem, frame);
+    PaintMainWindow(mainWindow, mem);
+    for (HWND h = GetWindow(mainWindow, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (!(GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE)) continue;
+        RECT r{}; GetWindowRect(h, &r);
+        MapWindowPoints(nullptr, mainWindow, (POINT*)&r, 2);
+        int saved = SaveDC(mem);
+        IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
+        SetViewportOrgEx(mem, r.left, r.top, nullptr);
+        SendMessageW(h, WM_PRINT, (WPARAM)mem, PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
+        RestoreDC(mem, saved);
+    }
+    bool ok = GetPixel(mem, 1, 1) != CLR_INVALID && GetPixel(mem, 1, 1) != GetPixel(mem, client.right - 2, 1);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    if (!output.empty()) {
+        const CLSID png{0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
+        Gdiplus::Bitmap image(frame, nullptr);
+        ok = ok && image.Save((output / name).c_str(), &png) == Gdiplus::Ok;
+    }
+    DeleteObject(frame);
+    if (!ok) throw std::runtime_error("Offscreen UI rendering failed");
+}
+// Run against controls created by the real preview path, without showing a
+// window, sending user input, querying SCM/WFP or touching installed profiles.
+static void TestPreviewControls(const fs::path& output) {
+    if (!previewMode || trayAdded || !fs::is_empty(profile) || IsWindowEnabled(btnSave)
+        || IsWindowEnabled(btnInstall) || IsWindowEnabled(btnRecover) || IsWindowEnabled(btnRemove))
+        throw std::runtime_error("Preview must start empty with system actions disabled");
+    if (!output.empty()) fs::create_directories(output);
+    if (activeTab != 1 || selectedSource != -1 || IsWindowEnabled(intervalCombo))
+        throw std::runtime_error("First-launch subscription page is not empty");
+    RenderPreview(output, L"empty.png");
+    auto now = sub::Now();
+    constexpr uint64_t GiB = 1ULL << 30;
+    auto nodes = [](int count) {
+        std::string body = "proxies:\n";
+        for (int i = 0; i < count; ++i)
+            body += "  - {name: 线路 " + std::to_string(i + 1) + ", type: socks5, server: 127.0.0.1, port: 9}\n";
+        return body;
+    };
+    Settings sample;
+    sample.sources = {{"legacy", "日常订阅", "https", "https://plan.example/private", nodes(24), 60, now - 600,
+                       {4*GiB, 47*GiB, 200*GiB, now + 27*86400 + 3600, {}}},
+                      {"two", "备用订阅", "https", "https://backup.example/secret", nodes(12), 360, now - 3600,
+                       {2*GiB, 89*GiB, 100*GiB, now + 4*86400 + 60, {}}},
+                      {"file", "本地线路", "file", "C:\\sample.yaml", nodes(3), 0, now - 900},
+                      {"other", "测试订阅", "https", "https://test.example/key", nodes(4)}};
+    sample.selected = "线路 1";
+    policies = {{"本地开发", "direct", "", {"C:\\Projects"}, {}, {}, {}},
+                {"工作应用", "proxy", "[file] 线路 1", {}, {"example.org"}, {"docs"}, {}},
+                {"测试拦截", "block", "", {}, {}, {"blocked"}, {}}};
+    SetSources(sample, true);
+    if (ChosenNode(nodeCombo) != sample.selected || ListView_GetItemCount(policyList) != 3
+        || ListView_GetItemCount(sourceList) != 4) throw std::runtime_error("Preview source and policy controls failed");
+    auto visible = [](HWND h) { return (GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0; };
+    const std::string logs =
+        "time=\"08:00:20\" msg=\"[TCP] client --> example.net:443 match Match using DIRECT\"\n"
+        "time=\"08:00:23\" msg=\"[TCP] client --> example.org:443 match Match using FolderProxy-Only[[file] 线路 1]\"\n"
+        "time=\"08:01:12\" msg=\"[UDP] client --> example.com:443 match Match using REJECT\"\n"
+        "time=\"08:01:45\" level=warning msg=\"订阅更新失败，稍后重试\"\n";
+    WriteFile(profile / L"core.log", logs);
+    WriteFile(profile / L"service.log", "2026-1-2 3:4:5 Service started\n");
+    for (int page = 0; page < 4; ++page) {
+        SelectTab(page);
+        if (visible(policyList) != (page == 0) || visible(sourceList) != (page == 1)
+            || visible(intervalCombo) != (page == 1) || visible(btnUpdateOne) != (page == 1)
+            || visible(btnInstall) != (page == 2) || visible(logList) != (page == 3))
+            throw std::runtime_error("Preview tab controls overlap");
+        if (ShowUsageSummary() != (page != 1)) throw std::runtime_error("Sidebar usage visibility mismatch");
+        const wchar_t* names[]{L"policies.png", L"subscriptions.png", L"service.png", L"logs.png"};
+        RenderPreview(output, names[page]);
+    }
+    constexpr int counts[]{4, 3, 1, 1, 1, 1, 1};
+    for (int i = 6; i >= 0; --i) {
+        SendMessageW(logFilterCombo, CB_SETCURSEL, i, 0);
+        RefreshLogs(true);
+        if (ListView_GetItemCount(logList) != counts[i]) throw std::runtime_error("Log filter count mismatch");
+    }
+    SetWindowTextW(logSearchEdit, L" EXAMPLE.ORG ");
+    if (ListView_GetItemCount(logList) != 1 || allLogEntries.at(filteredLogIdx.at(0)).outbound != L"代理 · 本地线路 / 线路 1")
+        throw std::runtime_error("Search or log source label mismatch");
+    SetWindowTextW(logSearchEdit, L"");
+    ClearLogView();
+    if (ListView_GetItemCount(logList) != 0) throw std::runtime_error("Clear log view failed");
+    RestoreLogHistory();
+    if (ListView_GetItemCount(logList) != 4 || ReadFile(profile / L"core.log") != logs)
+        throw std::runtime_error("Log restore changed the underlying file");
+    SelectTab(1);
+    if (FindDueSource(now + 2999) != -1 || FindDueSource(now + 3000) != 0 || IsWindowEnabled(btnUpdateOne))
+        throw std::runtime_error("Preview interval or internet action mismatch");
+    auto choose = [](int row) {
+        ListView_SetItemState(sourceList, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        if (selectedSource != row) throw std::runtime_error("Source selection did not follow the list");
+    };
+    auto interval = [](unsigned minutes) {
+        subui::SelectInterval(intervalCombo, minutes);
+        SendMessageW(mainWindow, WM_COMMAND, MAKEWPARAM(ID_INTERVAL, CBN_SELENDOK), (LPARAM)intervalCombo);
+    };
+    {
+        subui::IntervalTemplate form;
+        subui::IntervalInput input{42, fonts, currentDpi};
+        HWND dlg = CreateDialogIndirectParamW((HINSTANCE)GetWindowLongPtrW(mainWindow, GWLP_HINSTANCE),
+            &form.dialog, mainWindow, subui::IntervalProc, (LPARAM)&input);
+        if (!dlg) throw std::runtime_error("Cannot create hidden custom interval editor");
+        bool valid = subui::ReadMinutes(dlg) == 42 && !IsWindowVisible(dlg);
+        for (auto invalid : {L"4", L"43201", L"20x", L"5.5", L"", L"-6", L"4294967301"}) {
+            SetDlgItemTextW(dlg, subui::MinutesId, invalid);
+            valid = valid && subui::ReadMinutes(dlg) == 0;
+        }
+        DestroyWindow(dlg);
+        if (!valid) throw std::runtime_error("Custom interval editor did not validate whole minutes");
+    }
+    choose(1);
+    if (Text(intervalCombo) != L"每 6 小时") throw std::runtime_error("Source interval not restored");
+    RenderPreview(output, L"quota-low.png");
+    interval(42);
+    choose(2);
+    if (visible(intervalCombo) || IsWindowEnabled(intervalCombo) || visible(btnUpdateOne))
+        throw std::runtime_error("Local source should not have an interval control");
+    RenderPreview(output, L"local-file.png");
+    choose(3);
+    RenderPreview(output, L"quota-unknown.png");
+    sources[3].usage = {GiB, 10*GiB, 10*GiB, now - 1, {}};
+    RefreshSourceList(3);
+    if (subui::QuotaColor(sources[3].usage) != ui::kRed || subui::ExpiryTone(sources[3].usage, now) != 3)
+        throw std::runtime_error("Exhausted and expired subscription not marked");
+    RenderPreview(output, L"expired.png");
+    sources[3].usage = {};
+    RefreshSourceList(3);
+    choose(1);
+    if (Text(intervalCombo) != L"每 42 分钟" || sources[0].refreshMinutes != 60 || sources[1].refreshMinutes != 42
+        || sources[2].refreshMinutes || !sourceStates[1].Pending(sources[1]) || sourceStates[1].Due(sources[1], now))
+        throw std::runtime_error("A draft interval was applied early or changed the wrong source");
+    TickSubscriptions(mainWindow);
+    SendMessageW(mainWindow, WM_COMMAND, ID_UPDATE_ONE, 0);
+    if (pendingSource.valid() || updatingSource >= 0) throw std::runtime_error("Preview started a network request");
+    // A completed background fetch must not replace an unrelated unsaved interval or policy.
+    auto result = sources[0];
+    result.updatedAt = now; result.usage.download = 48*GiB;
+    policies[0].name = "draft";
+    std::promise<SourceRefresh> completed;
+    pendingSource = completed.get_future();
+    completed.set_value({result, nodeCatalog});
+    automaticUpdate = true;
+    SetUpdating(0); FinishSourceUpdate();
+    if (selectedSource != 1 || Gather().sources.at(1).refreshMinutes != 42 || nodeCatalog.UsageAt(sources, 0).Left() != 148*GiB
+        || policies[0].name != "draft" || IsWindowEnabled(btnSave)) throw std::runtime_error("Background refresh overwrote UI drafts");
+    // An unsaved node choice can disappear even though the saved default remains
+    // valid. Keep it visible as missing instead of silently choosing another.
+    SendMessageW(nodeCombo, CB_SETCURSEL, 23, 0);
+    result.body = nodes(20);
+    auto revised = nodeCatalog;
+    revised.ReplaceSource(0, result);
+    std::promise<SourceRefresh> replacement;
+    pendingSource = replacement.get_future();
+    replacement.set_value({result, std::move(revised)});
+    SetUpdating(0); FinishSourceUpdate();
+    wchar_t count[16]{};
+    ListView_GetItemText(sourceList, 0, 2, count, (int)std::size(count));
+    auto choice = SendMessageW(nodeCombo, CB_GETCURSEL, 0, 0);
+    if (ChosenNode(nodeCombo) != "线路 24" || SendMessageW(nodeCombo, CB_GETITEMDATA, choice, 0) != 1
+        || wcscmp(count, L"20") != 0 || selectedSource != 1 || Text(intervalCombo) != L"每 42 分钟")
+        throw std::runtime_error("Node refresh lost the missing draft node or selected source");
+    SendMessageW(nodeCombo, CB_SETCURSEL, 0, 0);
+    interval(360);
+    choose(0);
+    interval(0);
+    if (FindDueSource(now + 18000) != 1 || sources[0].refreshMinutes) throw std::runtime_error("Disabled source still scheduled");
+    std::promise<SourceRefresh> failed;
+    pendingSource = failed.get_future();
+    failed.set_exception(std::make_exception_ptr(std::runtime_error("test timeout")));
+    SetUpdating(1); FinishSourceUpdate();
+    if (sourceStates[1].retry.failures != 1 || sources[1].updatedAt != now - 3600 || FindDueSource(now + 240) != -1)
+        throw std::runtime_error("Failed auto refresh did not retain the snapshot or defer retry");
+    interval(60);
+    RECT compact{0, 0, S(780), S(620)};
+    AdjustWindowRectExForDpi(&compact, (DWORD)GetWindowLongPtrW(mainWindow, GWL_STYLE), FALSE, 0, currentDpi);
+    SetWindowPos(mainWindow, nullptr, 0, 0, compact.right - compact.left, compact.bottom - compact.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (layout.sourceFrame.bottom - layout.sourceFrame.top < S(120) || layout.cardUsage.bottom >= layout.cardDefaultNode.top)
+        throw std::runtime_error("Compact subscription layout overlaps");
+    RenderPreview(output, L"compact.png");
+    sourceStates[1].retry = {};
+    UpdateScheduleLabel(1);
+    for (int dpi : {144, 192}) {
+        RECT suggested{0, 0, ui::Scale(900, dpi), ui::Scale(654, dpi)};
+        AdjustWindowRectExForDpi(&suggested, (DWORD)GetWindowLongPtrW(mainWindow, GWL_STYLE), FALSE, 0, dpi);
+        SendMessageW(mainWindow, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), (LPARAM)&suggested);
+        RECT combo{}, button{}, table{};
+        GetWindowRect(intervalCombo, &combo); GetWindowRect(btnUpdateOne, &button); GetWindowRect(sourceList, &table);
+        if (combo.right >= button.left || table.bottom >= combo.top || Text(intervalCombo) != L"每 1 小时"
+            || currentDpi != dpi || layout.cardUsage.bottom >= layout.cardDefaultNode.top)
+            throw std::runtime_error("Scaled subscription controls overlap or lost selection");
+        RenderPreview(output, dpi == 144 ? L"scale-150.png" : L"scale-200.png");
+    }
+}
+static int Gui(HINSTANCE instance, const fs::path& preview = {}, bool test = false, const fs::path& images = {}) {
     previewMode = !preview.empty();
+    if (test && !previewMode) throw std::logic_error("UI test needs isolated preview data");
     if (!previewMode && !IsAdmin()) {
         if (ActivateSettings(FindWindowW(SettingsClass, nullptr))) return 0;
-        auto file = ExeDir() / L"FolderProxy.exe";
+        auto file = ExePath();
         auto result = (INT_PTR)ShellExecuteW(nullptr, L"runas", file.c_str(), nullptr, ExeDir().c_str(), SW_SHOWNORMAL);
         if (result <= 32) throw std::runtime_error("Administrator launch was cancelled; no network changes were made");
         return 0;
@@ -2093,22 +2579,27 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     }
     if (previewMode) fs::create_directories(profile);
     else SecureDirectory(profile);
-    if (!fs::exists(profile / L"settings.dat") && fs::exists(ExeDir() / L"bootstrap.dat")) {
+    if (!previewMode && !fs::exists(profile / L"settings.dat") && fs::exists(ExeDir() / L"bootstrap.dat")) {
         auto seed = YAML::Load(ReadSecret(ExeDir() / L"bootstrap.dat"));
         auto body = seed["body"].as<std::string>(); Settings s;
         s.subscription = seed["url"].as<std::string>(); s.selected = NodeNames(body).front();
-        SaveSettings(profile, s); WriteSecret(profile / L"subscription.dat", body);
+        FileUpdate initial(profile);
+        SaveSettings(initial.directory(), s); WriteSecret(initial.directory() / L"subscription.dat", body);
+        initial.Add(L"subscription.dat"); initial.Add(L"settings.dat");
+        initial.Apply(); initial.Commit();
     }
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(init)) WinError(init, "Initialize COM");
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES};
-    InitCommonControlsEx(&icc);
+    if (!InitCommonControlsEx(&icc)) throw std::runtime_error("Cannot initialize Windows controls");
 
     ULONG_PTR gdipToken{};
     Gdiplus::GdiplusStartupInput gdipInput;
-    Gdiplus::GdiplusStartup(&gdipToken, &gdipInput, nullptr);
+    if (Gdiplus::GdiplusStartup(&gdipToken, &gdipInput, nullptr) != Gdiplus::Ok)
+        throw std::runtime_error("Cannot initialize GDI+");
 
     brushCanvas       = CreateSolidBrush(ui::kCanvas);
     brushCard         = CreateSolidBrush(ui::kCard);
@@ -2130,7 +2621,7 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     RegisterClassExW(&cls);
 
     DWORD winStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-    RECT rect{0, 0, S(960), S(670)};
+    RECT rect{0, 0, S(1000), S(690)};
     AdjustWindowRectExForDpi(&rect, winStyle, FALSE, 0, (UINT)currentDpi);
     int winW = rect.right - rect.left;
     int winH = rect.bottom - rect.top;
@@ -2200,8 +2691,8 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     SetWindowTheme(sourceList, L"Explorer", nullptr);
     ListView_SetExtendedListViewStyle(sourceList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
     {
-        const wchar_t* titles[4] = {L"来源名称", L"类型", L"节点数", L"链接 / 文件"};
-        for (int i = 0; i < 4; ++i) {
+        const wchar_t* titles[]{L"来源名称", L"类型", L"节点", L"剩余流量", L"到期日期", L"自动更新"};
+        for (int i = 0; i < (int)std::size(titles); ++i) {
             LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
             col.fmt = (i == 2) ? LVCFMT_CENTER : LVCFMT_LEFT;
             col.cx = S(100); col.pszText = const_cast<wchar_t*>(titles[i]);
@@ -2210,6 +2701,11 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     }
     btnSources = ui::CreateFluentButton(mainWindow, instance, L"管理来源", ID_SOURCES, ui::BtnKind::Tinted, ui::kCard, fonts.button, currentDpi);
     btnRefresh = ui::CreateFluentButton(mainWindow, instance, L"刷新全部", ID_REFRESH, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
+    btnUpdateOne = ui::CreateFluentButton(mainWindow, instance, L"更新此项", ID_UPDATE_ONE, ui::BtnKind::Tinted, ui::kCard, fonts.button, currentDpi);
+    intervalCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                                   0, 0, 10, 10, mainWindow, (HMENU)(INT_PTR)ID_INTERVAL, instance, nullptr);
+    SetWindowTheme(intervalCombo, L"Explorer", nullptr);
+    SendMessageW(intervalCombo, CB_SETMINVISIBLE, 12, 0);
     nodeCombo  = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
                                  0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
     SetWindowTheme(nodeCombo, L"Explorer", nullptr);
@@ -2236,7 +2732,7 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     btnLogClear   = ui::CreateFluentButton(mainWindow, instance, L"清空", ID_LOG_CLEAR, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
     btnLogOpen    = ui::CreateFluentButton(mainWindow, instance, L"打开文件", ID_LOG_OPEN, ui::BtnKind::Secondary, ui::kCard, fonts.button, currentDpi);
     logList = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_TABSTOP |
-        LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
+        LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
     SetWindowTheme(logList, L"Explorer", nullptr);
     ListView_SetExtendedListViewStyle(logList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
     {
@@ -2249,7 +2745,7 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
         }
     }
 
-    actions = {btnRefresh, btnSources, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
+    actions = {btnRefresh, btnSources, btnUpdateOne, intervalCombo, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
                btnSave, btnInstall, btnRecover, btnLogs, btnRemove, btnFakeIp, btnLan, policyList, sourceList, nodeCombo, defaultActionCombo, connectionLogCheck, ipv6Check};
 
     ApplyFontsToControls();
@@ -2259,19 +2755,38 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     UpdateLayout(client.right - client.left, client.bottom - client.top);
 
     Fill(); State();
+    if (sources.empty()) SelectTab(1);
     if (previewMode) {
         for (HWND h : actions) EnableWindow(h, FALSE);
         for (HWND h : {btnSources, sourceList, nodeCombo, policyList, defaultActionCombo, connectionLogCheck, ipv6Check, btnFakeIp, btnLan, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
                        logSearchEdit, logFilterCombo, btnLogPause, btnLogRefresh, btnLogClear, btnLogOpen, logList}) EnableWindow(h, TRUE);
         SetWindowTextW(mainWindow, L"FolderProxy · 界面预览（不会修改系统）");
-        SetStatusDisplay(L"界面预览 · 服务与网络规则均未安装");
+        SyncSourceControls();
+        SetStatusDisplay(L"界面预览 · 不读取或更改系统服务与过滤规则");
     } else {
-        SetTimer(mainWindow, 1, 2000, nullptr);
+        if (!SetTimer(mainWindow, 1, 2000, nullptr)) throw std::runtime_error("Cannot initialize status timer");
         UpdateTray();
     }
-    ShowWindow(mainWindow, SW_SHOW); UpdateWindow(mainWindow);
-    MSG message{}; while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(mainWindow, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+    std::exception_ptr failure;
+    if (test) {
+        try { TestPreviewControls(images); } catch (...) { failure = std::current_exception(); }
+        SendMessageW(mainWindow, WM_CLOSE, 0, 0);
+        if (IsWindow(mainWindow)) {
+            DestroyWindow(mainWindow);
+            if (!failure) failure = std::make_exception_ptr(std::runtime_error("Closing preview left a hidden window"));
+        }
+    } else {
+        ShowWindow(mainWindow, SW_SHOW); UpdateWindow(mainWindow);
+        MSG message{}; while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            if (message.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) && IsWindowEnabled(mainWindow)) {
+                if (message.wParam >= '1' && message.wParam <= '4') { SelectTab((int)message.wParam - '1'); continue; }
+                if (message.wParam == 'S' && IsWindowEnabled(btnSave) && !(message.lParam & (1LL << 30))) {
+                    SendMessageW(mainWindow, WM_COMMAND, MAKEWPARAM(ID_SAVE, BN_CLICKED), (LPARAM)btnSave);
+                    continue;
+                }
+            }
+            if (!IsDialogMessageW(mainWindow, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+        }
     }
     ui::ButtonRegistry().clear();
     ui::ToggleRegistry().clear();
@@ -2285,16 +2800,72 @@ int Gui(HINSTANCE instance, const fs::path& preview) {
     Gdiplus::GdiplusShutdown(gdipToken);
     CoUninitialize();
     if (guiInstance) { CloseHandle(guiInstance); guiInstance = nullptr; }
+    if (failure) std::rethrow_exception(failure);
     return 0;
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
-    int count{}; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &count);
+static void TestLogViewer(const fs::path& scratch) {
+    NodeCatalog catalog;
+    catalog.labels.emplace("[id] Node", L"来源 / Node");
+    const auto proxy = logview::ParseCoreLine(
+        R"(time="2026-12-19T10:02:03Z" level=info msg="[TCP] 127.0.0.1:1234 --> example.org:443 match DomainSuffix/example.org using FolderProxy-Only[[id] Node]")", catalog);
+    if (proxy.time != L"10:02:03" || !proxy.isConnection || proxy.kind != logview::Kind::Proxy
+        || proxy.target != L"example.org:443" || proxy.outbound != L"代理 · 来源 / Node"
+        || proxy.rule != L"域名后缀: example.org" || proxy.searchKey.find(L"node") == std::wstring::npos)
+        throw std::runtime_error("Connection log parsing failed");
+    if (logview::FriendlyRule(R"(ProcessPathRegex/(?i)^C:[\\/]Apps[\\/]Agent\+Tool[\\/].*)") != L"程序目录: C:\\Apps\\Agent+Tool")
+        throw std::runtime_error("Directory log rendering failed");
+    auto failed = logview::ParseCoreLine("level=warning msg=\"[UDP] dial test (match Match) x --> example.org:53 error: "
+        + std::string(68, 'a') + "中文错误提示\"", catalog);
+    if (failed.kind != logview::Kind::Warn || failed.outbound.find(L"中文错误…") == std::wstring::npos)
+        throw std::runtime_error("Unicode error log was split");
+    if (logview::ParseServiceLine("2026-1-2 3:4:5 Service stopped").time != L"03:04:05")
+        throw std::runtime_error("Service time parsing failed");
+    const auto file = scratch / L"sample.log";
+    WriteFile(file, "old\none\ntwo\n");
+    if (logview::ReadTailShared(file, 8) != "one\ntwo\n" || logview::ReadTailShared(file, 7) != "two\n"
+        || logview::ReadTailShared(file, 20, 8) != "two\n")
+        throw std::runtime_error("Log tail boundary or clear offset failed");
+    auto before = logview::GetStamp(file);
+    if (!before.exists || logview::ViewStart(before, before) != 12) throw std::runtime_error("Log view clear failed");
+    WriteFile(file, "first\r\nsecond\n\nlast \xe4\xb8");
+    if (logview::ViewStart(before, logview::GetStamp(file)) != 0) throw std::runtime_error("Log rotation was missed");
+    auto entries = logview::LoadEntries(file, false, catalog, 2);
+    if (entries.size() != 2 || entries[0].raw.find(L'\ufffd') == std::wstring::npos || entries[1].raw != L"second")
+        throw std::runtime_error("Truncated UTF-8 or reverse log reading failed");
+}
+static void RunSelfTests(const fs::path& report, bool core) {
+    TempDirectory scratch(report.parent_path());
     try {
-        if (count > 1 && wcscmp(argv[1], L"--service") == 0) RunService();
-        else if (count > 1 && wcscmp(argv[1], L"--recover") == 0) {
+        sub::Test();
+        TestSubscriptionUpdate(scratch.path());
+        SelfTest(scratch.path(), core);
+        TestLogViewer(scratch.path());
+    } catch (const std::exception& e) {
+        std::string failure = std::string("FAIL: ") + e.what() + "\n";
+        if (fs::exists(scratch.path() / L"validation.log")) failure += ReadFile(scratch.path() / L"validation.log");
+        WriteFile(report, failure);
+        throw;
+    }
+    std::string results =
+        "PASS: policy order, legacy migration, default actions and proxy reject fallback; folders, domains, IP/CIDR/ports and URLs.\n"
+        "PASS: on-demand process lookup and sniffing, strict TUN routing, active node selection and full catalog validation.\n"
+        "PASS: DNS selection and changes, IPv6, fake-IP, LAN scope, source identity, subscription isolation and URL masking.\n"
+        "PASS: quota headers/notices, expiry, independent intervals, retry, metadata-only and node updates, failure and stale writes.\n"
+        "PASS: encrypted settings round trip, size limits, failed refresh, locked-file rollback and successful multi-file commit.\n"
+        "PASS: 5 simulated service update paths including failed restart, registration rollback and retained recovery files.\n"
+        "PASS: log parsing, Unicode, incomplete records, tail boundaries, rotation, newest-first limit and view offsets.\n";
+    if (core) results += "PASS: Mihomo -t accepted 9 synthetic configurations and rejected 1 invalid case (no TUN or service startup).\n";
+    WriteFile(report, results);
+}
+int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int) {
+    int count{}; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!argv) return 1;
+    try {
+        if (count == 2 && wcscmp(argv[1], L"--service") == 0) RunService();
+        else if (count == 2 && wcscmp(argv[1], L"--recover") == 0) {
             if (!IsAdmin()) {
-                auto result = (INT_PTR)ShellExecuteW(nullptr,L"runas",(ExeDir()/L"FolderProxy.exe").c_str(),L"--recover",nullptr,SW_SHOWNORMAL);
+                auto result = (INT_PTR)ShellExecuteW(nullptr,L"runas",ExePath().c_str(),L"--recover",nullptr,SW_SHOWNORMAL);
                 if (result<=32) throw std::runtime_error("Recovery elevation cancelled");
             } else {
                 if (MessageBoxW(nullptr,L"解除 FolderProxy 的外网保护并卸载服务，恢复普通直连？",L"恢复联网",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)==IDYES) {
@@ -2302,7 +2873,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 }
             }
         }
-        else if (count == 3 && wcscmp(argv[1],L"--preview")==0) {
+        else if (count == 3 && wcscmp(argv[1],L"--preview")==0 && argv[2][0]) {
             int result=Gui(instance,fs::path(argv[2])); LocalFree(argv); return result;
         }
         else if (count == 5 && wcscmp(argv[1],L"--check-lan")==0) {
@@ -2311,20 +2882,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             WriteFile(fs::path(argv[4]), "On-link route: " + link.local + " -> " + link.remote + ", interface LUID=" + std::to_string(id) + "\n");
         }
         else if (count == 3 && wcscmp(argv[1],L"--diagnose")==0) WriteFile(fs::path(argv[2]),GuardReport());
-        else if (count == 3 && wcscmp(argv[1],L"--self-test")==0) {
-            SelfTest(); WriteFile(fs::path(argv[2]),"PASS: opt-in LAN peer validation, exact local/remote/interface scope and persistence; fake-IP exclusions default migration, validation, normalization, deduplication, explicit empty list, config generation, encrypted persistence and WeChat loopback host; folder boundaries/case/subfolders; policy priority/actions; unmatched direct/block/proxy defaults and legacy migration; IPv6 default-off, user setting and encrypted persistence; optional connection logging level; dedicated nodes/reordering; source merging/isolation; IPv4/IPv6/CIDR/IP+port/URL conditions; IP priority and UDP reject fallback; invalid nodes/paths/domains/IPs/ports.\n");
+        else if (count == 3 && wcscmp(argv[1],L"--self-test")==0) RunSelfTests(argv[2], false);
+        else if (count == 3 && wcscmp(argv[1],L"--self-test-core")==0) RunSelfTests(argv[2], true);
+        else if ((count == 3 || count == 4) && wcscmp(argv[1],L"--self-test-ui")==0) {
+            fs::path report(argv[2]);
+            TempDirectory scratch(report.parent_path());
+            try { Gui(instance, scratch.path(), true, count == 4 ? fs::path(argv[3]) : fs::path{}); }
+            catch (const std::exception& e) { WriteFile(report, std::string("FAIL: ") + e.what() + "\n"); throw; }
+            WriteFile(report, "PASS: isolated hidden preview, source selection, 4 pages, 7 log filters, search, clear/restore and close.\n"
+                "PASS: quota rendering, compact/150%/200% layouts, preset/custom intervals, local opt-out, draft isolation and retry.\n");
         }
-        else if (count == 3 && wcscmp(argv[1],L"--compile-profile")==0) CompileProfile(fs::path(argv[2]),false);
+        else if (count == 3 && wcscmp(argv[1],L"--compile-profile")==0) CompileProfile(fs::path(argv[2]),PhysicalEgress());
         else if (count == 5 && wcscmp(argv[1],L"--config-from-files")==0) {
             auto settingsNode = YAML::Load(ReadFile(fs::path(argv[2])));
             auto s = ParseSettings(settingsNode);
-            WriteFile(fs::path(argv[4]),MakeConfig(s,ReadFile(fs::path(argv[3]))));
+            WriteFile(fs::path(argv[4]),MakeConfig(s,ReadFile(fs::path(argv[3]), SourceLimit)));
         }
         else if (count > 1) throw std::runtime_error("Unknown command line option");
         else if (count == 1) { int result = Gui(instance); LocalFree(argv); return result; }
         LocalFree(argv); return 0;
     } catch (const std::exception& e) {
-        if(count==1 || (count>1 && (wcscmp(argv[1],L"--recover")==0))) MessageBoxW(nullptr,Wide(e.what()).c_str(),L"FolderProxy",MB_OK|MB_ICONERROR);
+        if(count==1 || (count>1 && (wcscmp(argv[1],L"--recover")==0))) MessageBoxW(nullptr,DisplayText(e.what()).c_str(),L"FolderProxy",MB_OK|MB_ICONERROR);
         else {
             auto log=ExeDir().parent_path()/L".codex"/L"logs"/L"cli-error.log";
             try{WriteFile(log,e.what());}catch(...){}

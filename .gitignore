@@ -3,28 +3,48 @@
 .gemini/
 .claude/
 
+# Only public notices belong in the tracked distribution directory.
+/dist/*
+!/dist/THIRD_PARTY.md
+!/dist/licenses/
+/dist/licenses/*
+!/dist/licenses/Mihomo.txt
+!/dist/licenses/Wintun.txt
+!/dist/licenses/yaml-cpp.txt
+
 # Build workspace & compiled outputs
 build/
-dist/LanBuild/
 *.obj
 *.pdb
 *.ilk
 *.rsp
 *.log
+*.log.*
+*.dmp
 *.exe
 *.dll
 
-# Local secrets, DPAPI encrypted profiles & proxy configs
-dist/bootstrap.dat
+# Runtime profiles, caches, temporary validation files and rollback copies
+.fp-*
+diagnostics.txt
+cache.db*
 *.dat
+*.dat.*
 *.yaml
+*.yaml.*
 *.yml
+*.yml.*
+*.bak
+*.tmp
+*.key
+*.pem
+*.pfx
+*.p12
 .env
 .env.*
 !.env.example
 
 # Upstream source archives & OS/IDE files
-dist/licenses/*source*.zip
 *.zip
 .DS_Store
 Thumbs.db
