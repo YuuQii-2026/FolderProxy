@@ -1,5 +1,13 @@
 # FolderProxy
 
+## Android
+
+[下载 Android 0.2.0 预览版 · ARM64](https://github.com/YuuQii-2026/FolderProxy/releases/tag/android-v0.2.0) · [使用说明与源码](android/)
+
+支持 Android 10 及以上，无需 Root。可以按应用或目标分流、查看订阅余量、筛选连接日志。VPN 在独立前台服务中运行。只想代理特定应用时，把默认出口设为「直连」，再为这些应用添加代理策略。
+
+## Windows
+
 [下载 v1.3.0 · Windows x64](https://github.com/YuuQii-2026/FolderProxy/releases/tag/v1.3.0) · 首次使用请解压完整 ZIP，运行其中的 `FolderProxy.exe`。解压目录相当于下文源码构建的 `dist/`。升级时先从托盘退出旧界面，用新程序打开设置并点击“保存并应用”。无需先卸载服务。
 
 Windows 10/11 x64 原生 C++17 设置窗口与后台服务（MSVC 2022 `/MT` 静态编译），配合 **Mihomo v1.19.34** 与 **Wintun 0.14.1** 实现**按目录（进程路径正则）与域名精准分流 + WFP 严格防泄漏保护**。控制程序不依赖 Electron、WebView、Python 或 .NET 运行时。

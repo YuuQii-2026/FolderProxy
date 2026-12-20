@@ -1,0 +1,39 @@
+plugins { id 'com.android.application' version '9.1.0' }
+
+def abiName = findProperty('abi') ?: 'arm64-v8a'
+android {
+    namespace 'dev.folderproxy.app'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'dev.folderproxy.app'
+        minSdk 29
+        targetSdk 36
+        versionCode 2
+        versionName '0.2.0'
+    }
+    sourceSets.main.jniLibs.srcDirs = ["build/native/$abiName"]
+    packaging.jniLibs.useLegacyPackaging = true
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'keep.pro'
+        }
+        preview {
+            initWith release
+            signingConfig signingConfigs.debug
+            applicationIdSuffix '.preview'
+            matchingFallbacks = ['release']
+        }
+    }
+}
+
+// Don't silently produce a UI-only APK on a clean Android Studio checkout.
+tasks.register('verifyCore') {
+    doLast {
+        if (!file("build/native/$abiName/$abiName/libfolder.so").exists()) {
+            throw new GradleException("Missing Mihomo library. Run ./build.ps1 -Abi $abiName first.")
+        }
+    }
+}
+tasks.named('preBuild') { dependsOn 'verifyCore' }
