@@ -39,6 +39,7 @@ public final class Home extends Activity {
     int pollId;
     TextView up,down,clock;
     String saved;
+    private Boolean cardExcluded;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -90,6 +91,7 @@ public final class Home extends Activity {
     @Override protected void onResume() {
         super.onResume();
         visible=true;
+        cardExcluded=null;
         getContentResolver().registerContentObserver(Control.uri(this),false,observer);
         poll(true);
         if(page==3 && data!=null)logs.resume();
@@ -191,6 +193,13 @@ public final class Home extends Activity {
             bar.addView(mark,dp(34),dp(34));gap(bar,10);
         }
         fill(bar,text(page==0?"FolderProxy":TABS[page],page==0?23:26,ink,true));
+        if(page==0 && connectedToService && lastState==Tunnel.ON) {
+            TextView close=text("收起界面",14,green,true);
+            close.setGravity(Gravity.CENTER);
+            close.setContentDescription("收起界面，保留 VPN 连接");
+            click(close,tint,20,this::closePanel);
+            bar.addView(close,dp(88),dp(40));
+        }
         if(page==1||page==2) {
             FrameLayout f=new FrameLayout(this);
             f.addView(new Art(this,Art.ADD,green),new FrameLayout.LayoutParams(dp(24),dp(24),Gravity.CENTER));
@@ -261,7 +270,7 @@ public final class Home extends Activity {
         }
         section("路由");
         LinearLayout c=card();
-        row(c,Art.GLOBE,"默认出口",label(data.fallback),this::fallback);
+        defaultRow(c);
         row(c,Art.ROUTE,"分流策略",data.rules.isEmpty()?"按应用或目标分配出口":data.rules.size()+" 条规则，按顺序匹配",()->show(1));
         row(c,Art.SOURCE,"节点来源",sourceSummary(),()->show(2));
         if(!pending && data.rules.isEmpty() && DIRECT.equals(data.fallback))
@@ -298,6 +307,7 @@ public final class Home extends Activity {
                             vpn.getBoolean("lockdown")!=result.getBoolean("lockdown");
                     connectedToService=true;
                     vpn=result;
+                    if(cardExcluded==null || lastState!=state)updateCard(state);
                     if(data!=null && change && page==0)show(0);
                     if(data!=null && change && page==4)show(4);
                     lastState=state;
@@ -316,6 +326,13 @@ public final class Home extends Activity {
                 handler.post(()->{if(visible && id==pollId)schedulePoll(1500);});
             }
         });
+    }
+    // Finish our own UI task, not the started foreground service. This avoids
+    // asking an OEM recent-apps cleaner to close the package on our behalf.
+    void closePanel() {
+        if(!editable() || !connectedToService || lastState!=Tunnel.ON)return;
+        if(isTaskRoot())finishAndRemoveTask();
+        else finish();
     }
     void toggle() {
         if(busy || !connectedToService)return;
@@ -479,7 +496,18 @@ public final class Home extends Activity {
         });
     }
     void fallback(){
-        if(editable())choose("默认出口",exits,data.fallback,id->{data.fallback=id;save();});
+        if(editable())defaultRoute(data.fallback);
+    }
+    void defaultRoute(String out){
+        new RouteEditor(this,"默认链路",true,out,data.front,(id,f)->{
+            if(id.equals(data.fallback)&&f.equals(data.front))return;
+            data.fallback=id;data.front=f;save();
+        });
+    }
+    void defaultRow(LinearLayout card){
+        String label=RouteEditor.summary(this,data.fallback,data.front);
+        if(!proxy(data.fallback)&&data.front.startsWith("via:"))label+="  ·  策略前置："+label(data.front.substring(4));
+        row(card,Art.GLOBE,"默认出口与前置",label,this::fallback);
     }
     void policies() {
         hint("从上到下匹配，首条命中即生效。未命中时使用默认出口。");
@@ -491,20 +519,21 @@ public final class Home extends Activity {
             for(JSONObject r:data.rules) {
                 int k=Arrays.asList(TYPES).indexOf(r.optString("kind"));
                 row(c,k==0?Art.HOME:Art.ROUTE,(++i)+"   "+r.optString("label"),
-                        KINDS[k]+"  →  "+label(r.optString("out")),()->editRule(r));
+                        KINDS[k]+"  ·  "+RouteEditor.summary(this,r.optString("out"),r.optString("front")),()->editRule(r));
             }
         }
         section("未命中");
-        row(card(),Art.GLOBE,"默认出口",label(data.fallback),this::fallback);
+        defaultRow(card());
     }
     void editRule(JSONObject r){
         if(!editable())return;
         int i=data.rules.indexOf(r);
-        menu(r.optString("value"),new String[]{"更换出口","上移","下移","删除策略"},op->{
+        menu(r.optString("value"),new String[]{"编辑出口与前置","上移","下移","删除策略"},op->{
             if(op==0){
-                choose("选择出口",exits,r.optString("out"),id->{
+                new RouteEditor(this,"策略链路",false,r.optString("out"),r.optString("front"),(id,f)->{
+                    if(id.equals(r.optString("out"))&&f.equals(r.optString("front")))return;
                     data.rules.set(i,obj("kind",r.optString("kind"),"value",r.optString("value"),
-                            "label",r.optString("label"),"out",id));save();
+                            "label",r.optString("label"),"out",id,"front",f));save();
                 });
             }else if(op==3){
                 alert("删除策略？",r.optString("label")).setNegativeButton("取消",null)
@@ -556,7 +585,11 @@ public final class Home extends Activity {
                 busy=false;
                 if(!error.isEmpty()){toast(error);return;}
                 choose(name+" 的出口",exits,"",id->{
-                    data.rules.add(obj("kind",TYPES[k],"value",value,"label",name,"out",id));save();
+                    java.util.function.BiConsumer<String,String> commit=(out,front)->{
+                        data.rules.add(obj("kind",TYPES[k],"value",value,"label",name,"out",out,"front",front));save();
+                    };
+                    if(proxy(id))new RouteEditor(this,"策略链路",false,id,"inherit",commit);
+                    else commit.accept(id,"off");
                 });
             });
         });
@@ -605,13 +638,13 @@ public final class Home extends Activity {
             if(op==0) {
                 Map<String,String> opts=new LinkedHashMap<>();
                 for(String key:exits.keySet())if(key.startsWith(id+"/"))opts.put(key,exits.get(key));
-                choose("设为默认出口",opts,data.fallback,k->{data.fallback=k;save();});
+                choose("设为默认出口",opts,data.fallback,this::defaultRoute);
             }else if(op==1) {
                 input("来源名称","输入便于识别的名称",name->{
                     try{source.put("label",name);save(data.uses(id));}catch(JSONException e){toast("名称无效");}
                 });
             }else if(op==2){
-                if(data.uses(id)){toast("请先更换正在引用该来源的出口");return;}
+                if(data.uses(id)){toast("请先更换正在引用该来源的前置或出口");return;}
                 alert("删除来源？","将同时删除该来源的所有节点。").setPositiveButton("删除",(a,b)->{
                     data.sources.remove(source);save(false);
                 }).setNegativeButton("取消",null).show();
@@ -668,8 +701,9 @@ public final class Home extends Activity {
                     else{
                         int i=data.sources.indexOf(existing);data.sources.set(i,next);
                         Map<String,String> updated=data.exits();
-                        if(!updated.containsKey(data.fallback)||data.rules.stream().anyMatch(r->!updated.containsKey(r.optString("out")))){
-                            data.sources.set(i,existing);failed("更新将移除使用中的节点，已保留旧配置");return;
+                        try{data.validatePaths(updated,data.fallback,data.front);}
+                        catch(IllegalArgumentException e){
+                            data.sources.set(i,existing);data.exits();failed(e.getMessage()+"，已保留旧配置");return;
                         }
                     }
                     save(existing!=null && data.uses(id) &&
@@ -689,38 +723,126 @@ public final class Home extends Activity {
     private boolean restricted(){
         return getSystemService(ActivityManager.class).isBackgroundRestricted();
     }
+    private boolean protectCard(){
+        return getPreferences(MODE_PRIVATE).getBoolean("protectCard",false);
+    }
+    // Only change the task rooted at our own launcher. Keep the launcher,
+    // VPN notification, Android's VPN entry and the stop switch available.
+    private void updateCard(int state){
+        boolean exclude=state==Tunnel.ON && protectCard();
+        if(Boolean.valueOf(exclude).equals(cardExcluded))return;
+        cardExcluded=exclude;
+        try {
+            for(ActivityManager.AppTask task:getSystemService(ActivityManager.class).getAppTasks()){
+                ActivityManager.RecentTaskInfo info=task.getTaskInfo();
+                if(info.taskId!=getTaskId() || !getComponentName().equals(info.baseActivity))continue;
+                boolean hidden=(info.baseIntent.getFlags() & Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)!=0;
+                if(hidden!=exclude)task.setExcludeFromRecents(exclude);
+                return;
+            }
+        } catch(RuntimeException ignored) {}
+        if(exclude)toast("系统未允许隐藏卡片，请改用首页「收起界面」");
+    }
+    void cardSettings(){
+        boolean enabled=protectCard();
+        alert("防误清理","连接期间不在最近任务中显示 FolderProxy 卡片，避免上划误清理。仍可从桌面或通知打开，手动断开后恢复显示。\n\n这不能阻止系统强制结束应用。")
+                .setNegativeButton("取消",null)
+                .setPositiveButton(enabled?"关闭":"开启",(d,i)->{
+                    getPreferences(MODE_PRIVATE).edit().putBoolean("protectCard",!enabled).apply();
+                    updateCard(lastState);
+                    show(4);
+                }).show();
+    }
     void settings(){
         LinearLayout c=card();
         String guide=colorOS()?"ColorOS · 后台活动与自启动":"独立 VPN 进程 · 后台权限与自启动";
         row(c,Art.REFRESH,"后台常驻",restricted()?"系统已限制后台运行，点此查看设置":
                 vpn.getBoolean("always") && lastState==Tunnel.ON?"系统已开启「始终开启 VPN」":guide,this::background);
+        row(c,Art.HOME,"防误清理",protectCard()?"已开启 · 连接时隐藏最近任务卡片":"已关闭 · 上划卡片会断线时开启",this::cardSettings);
         row(c,Art.SHIELD,"系统断网保护","始终开启 VPN · 阻止无 VPN 连接",this::vpnSettings);
+        row(c,Art.GLOBE,"校园网认证",data.portal.isEmpty()?"自动识别系统登录页 · 设置域名关键词":
+                "Wi-Fi 直连 · "+data.portal,this::portal);
         row(c,Art.GLOBE,"网络与 DNS","IPv4 · Fake-IP · DNS over HTTPS",()->
-            alert("网络与 DNS","应用流量进入本地 VPN，IPv6 默认阻断。DNS 使用 223.5.5.5 和 1.1.1.1 的 DoH，独立于节点直连。应用归属识别失败时会继续匹配后续规则。")
+            alert("网络与 DNS","应用流量进入本地 VPN，IPv6 默认阻断。默认使用 223.5.5.5 和 1.1.1.1 的 DoH，独立于节点直连。校园网认证直连使用 Wi-Fi 解析。应用归属识别失败时会继续匹配后续规则。")
                     .setPositiveButton("知道了",null).show());
         section("关于");
-        row(card(),Art.FILE,"FolderProxy","0.2.0  ·  Mihomo 1.19.34",()->
+        row(card(),Art.FILE,"FolderProxy","0.3.0  ·  Mihomo 1.19.34",()->
             alert("FolderProxy","Java 原生界面与 Mihomo 内核。\n配置信息使用 Android Keystore 加密存储。\n\nMihomo © MetaCubeX  ·  GPLv3")
                     .setPositiveButton("关闭",null).setNeutralButton("开源许可",(a,b)->startActivity(
                         new Intent(Intent.ACTION_VIEW,Uri.parse("https://github.com/MetaCubeX/mihomo/blob/v1.19.34/LICENSE")))).show());
         hint("日志默认关闭，只保存在内存里。修改策略后，在首页点「应用更改」或重新连接。");
     }
+    void portal(){
+        EditText field=new EditText(this);
+        field.setSingleLine();
+        field.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        field.setHint("域名关键词或 IPv4 地址");
+        field.setText(data.portal);
+        field.selectAll();
+        LinearLayout box=layout(true);
+        box.setPadding(dp(20),dp(8),dp(20),0);
+        box.addView(field);
+        AlertDialog dlg=alert("校园网认证","Wi-Fi 尚未通过验证时，自动识别系统登录页。若仍空白，填写认证域名中有辨识度的一段，留空恢复自动识别。\n\n仅对已判为直连的 TCP 连接生效。匹配的域名会在所有 Wi-Fi 下使用该网络解析和连接。")
+                .setView(box).setPositiveButton("保存",null).setNegativeButton("取消",null).show();
+        dlg.getButton(-1).setOnClickListener(v->{
+            String value=field.getText().toString().trim().toLowerCase(Locale.ROOT);
+            if(!value.isEmpty() && (!value.matches("[a-z0-9][a-z0-9.-]{1,251}[a-z0-9]") ||
+                    value.contains("..") || (value.matches("[0-9.]+") && !android.util.Patterns.IP_ADDRESS.matcher(value).matches()))){
+                field.setError("请输入至少 3 个字符的域名关键词或完整 IPv4，不含网址和端口");
+                return;
+            }
+            dlg.dismiss();
+            if(!value.equals(data.portal)){data.portal=value;save();}
+        });
+    }
     void background(){
         boolean notice=getSystemService(NotificationManager.class).areNotificationsEnabled();
         boolean color=colorOS();
-        String battery=color?
-                "在「应用信息 → 耗电管理」允许后台活动，部分版本叫「允许完全后台行为」。在系统设置搜索「自启动」，允许 FolderProxy 自启动。":
-                "在「应用信息 → 电池」允许后台运行。部分系统还需要开启应用自启动。";
-        String guide="划掉界面不会主动断开 VPN。"+(notice?"":"可在应用信息中开启通知，查看运行状态。")+
-                (restricted()?"\n系统当前限制了后台运行。":"")+
-                "\n\n1. "+battery+"\n\n2. 在「VPN 设置」点 FolderProxy 旁的齿轮，开启「始终开启 VPN」。只为常驻，无需开启断网保护。"+
-                (color?"\n\n若一键清理仍会断开，可在最近任务菜单锁定应用卡片。":"")+"强行停止应用仍会断开 VPN。";
-        alert(color?"后台常驻 · ColorOS":"后台常驻",guide)
+        String always=lastState!=Tunnel.ON?"连接后可检查":vpn.getBoolean("always")?"已开启":"未开启";
+        String guide="始终开启 VPN："+always+(restricted()?"\n系统限制了后台运行":"")+
+                (notice?"":"\n通知未开启，可在应用信息中允许")+
+                "\n\n上划卡片会断线？请改用首页「收起界面」，或在设置开启「防误清理」。"+
+                "\n\n在「应用信息 → "+(color?"耗电管理":"电池")+"」允许后台活动。"+
+                (color?"检查自启动权限；用一键清理时可锁定任务卡片。":"")+
+                "\n\n在「VPN 设置」点 FolderProxy 旁的齿轮，开启「始终开启 VPN」让系统按需重连。不需要开启断网保护。";
+        AlertDialog dialog=alert(color?"后台常驻 · ColorOS":"后台常驻",guide)
             .setNegativeButton("关闭",null).setNeutralButton("VPN 设置",(a,b)->openVpnSettings())
             .setPositiveButton("应用信息",(a,b)->{
                 try{startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName())));}
                 catch(ActivityNotFoundException e){startActivity(new Intent(Settings.ACTION_SETTINGS));}
             }).show();
+        if(Build.VERSION.SDK_INT>=30)io.execute(()->{
+            String reason=lastVpnExit();
+            handler.post(()->{
+                if(!isDestroyed() && dialog.isShowing())dialog.setMessage(guide+"\n\n"+reason);
+            });
+        });
+    }
+    private String lastVpnExit(){
+        if(Build.VERSION.SDK_INT<30)return "";
+        // The provider can run while disconnected. Report a process exit,
+        // never claim it was a tunnel failure or collect the stack trace.
+        try {
+            String name=getPackageName()+":vpn";
+            for(ApplicationExitInfo exit:getSystemService(ActivityManager.class)
+                    .getHistoricalProcessExitReasons(getPackageName(),0,20)) {
+                if(!name.equals(exit.getProcessName()))continue;
+                String reason;
+                switch(exit.getReason()){
+                    case ApplicationExitInfo.REASON_USER_REQUESTED: reason="清理或停止请求";break;
+                    case ApplicationExitInfo.REASON_LOW_MEMORY: reason="内存不足";break;
+                    case ApplicationExitInfo.REASON_CRASH: reason="应用崩溃";break;
+                    case ApplicationExitInfo.REASON_CRASH_NATIVE: reason="原生代码崩溃";break;
+                    case ApplicationExitInfo.REASON_ANR: reason="应用无响应";break;
+                    case ApplicationExitInfo.REASON_SIGNALED: reason="系统信号 "+exit.getStatus();break;
+                    case ApplicationExitInfo.REASON_PACKAGE_UPDATED: reason="应用更新";break;
+                    default: reason="系统原因码 "+exit.getReason();
+                }
+                return "最近一次 VPN 进程退出（不一定是断线）\n"+
+                        android.text.format.DateFormat.format("MM-dd HH:mm",exit.getTimestamp())+" · "+reason;
+            }
+        }catch(RuntimeException ignored){}
+        return "暂无可用的 VPN 进程退出记录";
     }
     void openVpnSettings(){
         try{startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));}

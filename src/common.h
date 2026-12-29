@@ -109,15 +109,25 @@ struct Settings {
         std::string action; // block, proxy, direct
         std::string node; // Empty keeps the profile default for migrated policies.
         std::vector<std::string> folders, suffixes, keywords, ips;
+        std::string front; // "" = node preset, "inherit", "off", or "via:" + stable key
     };
     std::vector<Policy> policies;
+    std::unordered_map<std::string, std::string> chains; // UI-selected front node per merged node key.
 };
 Settings ReadSettings(const fs::path& dir);
 Settings ParseSettings(const YAML::Node& root);
 std::string MergeSources(const std::vector<Settings::Source>& sources);
 std::string ResolveSources(Settings& settings, const fs::path& dir, bool refresh);
 std::string SourceNodeKey(const Settings::Source& source, const std::string& name);
+using Links = std::unordered_map<std::string, std::string>;
+// Returned in physical connection order: first hop ... exit.
+std::vector<std::string> ProxyPath(const std::string& exitKey, const std::string& choice,
+                                   const std::string& defaultKey, const Links& links);
 struct NodeCatalog {
+    struct Ref { std::string local, prefix, dialer; };
+    std::unordered_map<std::string, Ref> refs;
+    Links links;
+    void ResolveLinks();
     std::vector<std::string> keys;
     std::vector<size_t> counts;
     std::vector<sub::Usage> hints;
@@ -152,6 +162,7 @@ struct Egress {
 Egress PhysicalEgress();
 void SaveSettings(const fs::path& dir, const Settings& settings);
 std::vector<std::string> NodeNames(const std::string& subscription);
+bool NodeContentChanged(const std::string& next, const std::string& old);
 void ValidatePolicy(const Settings::Policy& policy);
 // The live config contains only routed nodes. On save, also validate the full
 // catalog (when larger) without publishing it as the live plaintext config.

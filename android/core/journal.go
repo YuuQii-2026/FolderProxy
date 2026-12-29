@@ -159,6 +159,8 @@ func readDecision(e log.Event, labels map[string]string) (d decision, ok bool) {
 		return
 	}
 	switch alias {
+	case wifiAlias:
+		d.Action, d.Node = "DIRECT", "Wi-Fi 认证"
 	case "DIRECT", "REJECT":
 		d.Action = alias
 	default:

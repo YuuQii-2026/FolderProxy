@@ -449,9 +449,10 @@ static Settings::Source RefreshSnapshot(const fs::path& profile, const Settings:
     std::string changed;
     if (source->body != expected.body) {
         // Ignore changes to provider notices and unused document sections.
-        auto merged = MergeSources({*source});
-        if (merged != MergeSources({expected}))
-            changed = settings.sources.size() == 1 ? std::move(merged) : MergeSources(settings.sources);
+        // A dialer may live in another subscription. Never validate an
+        // individual snapshot in isolation or mutate the live profile.
+        if (NodeContentChanged(source->body, expected.body))
+            changed = MergeSources(settings.sources);
     }
     commit(settings, previous, changed);
     return std::move(*source);
@@ -548,6 +549,23 @@ void TestSubscriptionUpdate(const fs::path& scratch) {
         || catalog.UsageAt(saved.sources, 0).Left() != 1610612736
         || sub::Date(catalog.UsageAt(saved.sources, 0).expire.value_or(0)) != L"2032-01-01")
         throw std::runtime_error("Updated source nodes or notice fallback not persisted");
+    {
+        auto linked = saved;
+        linked.sources[0].body = "proxies: [{name: One, type: socks5, server: 127.0.0.1, port: 10, dialer-proxy: 'B / One'}]";
+        SaveSettings(dir,linked);
+        auto next=RefreshSnapshot(dir,linked.sources[0],[](auto& a){
+            a.body.replace(a.body.find("port: 10"),8,"port: 11");
+        },commit);
+        auto index=IndexSources(linked.sources);
+        index.ReplaceSource(0,next);
+        if (index.links.at("[a] One")!="[b] One" || ReadSettings(dir).sources[0].body!=next.body)
+            throw std::runtime_error("Cross-source dialer refresh failed");
+        snapshot=ReadSecret(dir / L"settings.dat");
+        mustFail(linked.sources[1],[](auto& b){
+            b.body="proxies: [{name: Other, type: socks5, server: 127.0.0.1, port: 10}]";
+        });
+        SaveSettings(dir,saved);
+    }
     try {
         RefreshSnapshot(dir, fresh, [&](auto& a) {
             update(a);

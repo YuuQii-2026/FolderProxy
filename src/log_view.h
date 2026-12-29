@@ -213,6 +213,14 @@ inline std::wstring FormatOutbound(const std::string& rawOut, const NodeCatalog&
     auto rb = rawOut.rfind(']');
     if (lb != std::string::npos && lb > 0 && rb == rawOut.size() - 1 && rb > lb + 1) {
         std::string inner = rawOut.substr(lb + 1, rb - lb - 1);
+        if (inner.rfind("FolderProxy-Route-",0)==0) {
+            auto start=inner.find(' '), arrow=inner.find(" → ");
+            if (start<arrow && arrow!=std::string::npos) {
+                auto front=inner.substr(start+1,arrow-start-1);
+                auto exitKey=inner.substr(arrow+std::string(" → ").size());
+                return L"代理 · "+(front=="单跳" ? L"单跳" : catalog.Label(front))+L" → "+catalog.Label(exitKey);
+            }
+        }
         std::wstring label = catalog.Label(inner);
         if (!label.empty()) return L"代理 · " + label;
     }

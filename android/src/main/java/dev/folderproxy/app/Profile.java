@@ -19,7 +19,9 @@ final class Profile {
     static final String[] TYPES = {"PROCESS-NAME", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "DST-PORT"};
     static final String[] KINDS = {"应用", "域名及子域名", "域名关键词", "IPv4 / 网段", "目标端口"};
     final List<JSONObject> sources = new ArrayList<>(), rules = new ArrayList<>();
-    String fallback = DIRECT, revision = "";
+    String fallback = DIRECT, revision = "", portal = "";
+    String front = "";
+    final Map<String,String> nativeFront=new HashMap<>();
     static JSONObject obj(Object... kv) {
         JSONObject o = new JSONObject();
         try {
@@ -32,6 +34,8 @@ final class Profile {
         JSONObject root = new JSONObject(s);
         fallback = root.getString("default");
         revision = root.optString("revision");
+        portal = root.optString("portal");
+        front = root.optString("front");
         copy(root.getJSONArray("sources"), sources);
         copy(root.getJSONArray("rules"), rules);
         // Older imports didn't retain response headers. Recover published
@@ -49,9 +53,11 @@ final class Profile {
         for (int i=0;i<from.length();i++) to.add(from.getJSONObject(i));
     }
     String json() {
-        return obj("default",fallback,"revision",revision,"sources",new JSONArray(sources),"rules",new JSONArray(rules)).toString();
+        return obj("default",fallback,"revision",revision,"portal",portal,"front",front,
+                "sources",new JSONArray(sources),"rules",new JSONArray(rules)).toString();
     }
     Map<String,String> exits() {
+        nativeFront.clear();
         Map<String,String> result = new LinkedHashMap<>();
         result.put(DIRECT,"直连");
         result.put(REJECT,"拦截");
@@ -59,15 +65,51 @@ final class Profile {
             JSONArray nodes=s.optJSONArray("nodes");
             for (int i=0;i<nodes.length();i++) {
                 String n=nodes.optJSONObject(i).optString("name");
-                result.put(s.optString("id")+"/"+n, n+"  ·  "+s.optString("label"));
+                String prefix=s.optString("id")+"/";
+                result.put(prefix+n, n+"  ·  "+s.optString("label"));
+                String via=nodes.optJSONObject(i).optString("dialer-proxy");
+                if(!via.isEmpty())nativeFront.put(prefix+n,prefix+via);
             }
         }
         return result;
     }
     boolean uses(String id) {
-        if (fallback.startsWith(id+"/")) return true;
-        for (JSONObject r:rules) if (r.optString("out").startsWith(id+"/")) return true;
+        if (fallback.startsWith(id+"/") || front.startsWith("via:"+id+"/")) return true;
+        for (JSONObject r:rules) if (r.optString("out").startsWith(id+"/") ||
+                r.optString("front").startsWith("via:"+id+"/")) return true;
         return false;
+    }
+    static boolean proxy(String id){return !DIRECT.equals(id) && !REJECT.equals(id);}
+    String first(String out,String choice){
+        if(choice.isEmpty())return nativeFront.getOrDefault(out,"");
+        if(choice.startsWith("via:"))return choice.substring(4);
+        return "";
+    }
+    List<String> path(Map<String,String> nodes,String out,String choice,String shared){
+        if(!nodes.containsKey(out))throw new IllegalArgumentException("出口已失效");
+        List<String> path=new ArrayList<>();
+        path.add(out);
+        if(proxy(out)){
+            String key="inherit".equals(choice)?shared:first(out,choice);
+            while(!key.isEmpty()){
+                if(!nodes.containsKey(key) || !proxy(key))throw new IllegalArgumentException("前置节点已失效");
+                if(path.contains(key))throw new IllegalArgumentException("链路成环，请更换前置或出口");
+                if(path.size()>=16)throw new IllegalArgumentException("链路不能超过 16 跳");
+                path.add(key);
+                key=nativeFront.getOrDefault(key,"");
+            }
+        }
+        Collections.reverse(path);
+        return path;
+    }
+    void validatePaths(Map<String,String> nodes,String out,String choice){
+        String shared=first(out,choice);
+        if(!shared.isEmpty() && !nodes.containsKey(shared))throw new IllegalArgumentException("默认前置节点已失效");
+        path(nodes,out,choice,shared);
+        for(JSONObject rule:rules){
+            try{path(nodes,rule.optString("out"),rule.optString("front"),shared);}
+            catch(IllegalArgumentException e){throw new IllegalArgumentException("策略「"+rule.optString("label")+"」："+e.getMessage());}
+        }
     }
     private static SecretKey key(boolean create) throws Exception {
         KeyStore store=KeyStore.getInstance("AndroidKeyStore");

@@ -19,10 +19,10 @@ func TestRoute(t *testing.T) {
 		t.Fatal(string(b))
 	}
 	p := profile{Sources: []source{{"a", nodes, "A"}, {"b", nodes, "B"}}, Rules: []rule{
-		{"PROCESS-NAME", "dev.example.app", "a/🇯🇵,节点"},
-		{"DOMAIN-SUFFIX", "example.org", "REJECT"},
-		{"IP-CIDR", "10.0.0.1", "DIRECT"},
-		{"DST-PORT", "80", "b/🇯🇵,节点"},
+		{"PROCESS-NAME", "dev.example.app", "a/🇯🇵,节点", ""},
+		{"DOMAIN-SUFFIX", "example.org", "REJECT", ""},
+		{"IP-CIDR", "10.0.0.1", "DIRECT", ""},
+		{"DST-PORT", "80", "b/🇯🇵,节点", ""},
 	}, Default: "a/🇯🇵,节点"}
 	labels := map[string]string{}
 	raw, e := compile(p, labels)
@@ -54,7 +54,7 @@ func TestInvalid(t *testing.T) {
 			t.Fatal(s)
 		}
 	}
-	for _, r := range []rule{{"DST-PORT", "65536", "DIRECT"}, {"PROCESS-NAME", "a,b", "DIRECT"}, {"IP-CIDR", "10.0.0.0/40", "REJECT"}, {"DOMAIN-SUFFIX", "http://abc", "DIRECT"}, {"DOMAIN-KEYWORD", "foo", "missing"}} {
+	for _, r := range []rule{{"DST-PORT", "65536", "DIRECT", ""}, {"PROCESS-NAME", "a,b", "DIRECT", ""}, {"IP-CIDR", "10.0.0.0/40", "REJECT", ""}, {"DOMAIN-SUFFIX", "http://abc", "DIRECT", ""}, {"DOMAIN-KEYWORD", "foo", "missing", ""}} {
 		if _, e := compile(profile{Rules: []rule{r}, Default: "DIRECT"}, nil); e == nil {
 			t.Fatal(r)
 		}

@@ -8,6 +8,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <memory>
+#include <map>
 #include <numeric>
 #include <unordered_set>
 
@@ -214,6 +215,7 @@ Settings ParseSettings(const YAML::Node& n) {
             p.name = Setting(item, "name"); p.action = Setting(item, "action");
             CheckAction(p.action);
             p.node = Setting(item, "node");
+            p.front = Setting(item, "front");
             if (item["folders"]) p.folders = item["folders"].as<std::vector<std::string>>();
             if (item["suffixes"]) p.suffixes = item["suffixes"].as<std::vector<std::string>>();
             if (item["keywords"]) p.keywords = item["keywords"].as<std::vector<std::string>>();
@@ -227,6 +229,18 @@ Settings ParseSettings(const YAML::Node& n) {
             if (n[pair.first]) *pair.second = n[pair.first].as<std::vector<std::string>>();
         if (!p.folders.empty() || !p.suffixes.empty() || !p.keywords.empty())
             s.policies.push_back(std::move(p));
+    }
+    if (n["chains"]) {
+        if (!n["chains"].IsMap()) throw std::runtime_error("chains must be a mapping");
+        for (const auto& entry : n["chains"]) {
+            if (!entry.first.IsScalar() || !entry.second.IsScalar() || entry.first.Scalar().empty()
+                || entry.second.Scalar().empty() || entry.first.Scalar().find('\0') != std::string::npos
+                || entry.second.Scalar().find('\0') != std::string::npos
+                || entry.second.Scalar().find_first_of("\r\n") != std::string::npos)
+                throw std::runtime_error("chains must map node names to non-empty front node names");
+            if (!s.chains.emplace(entry.first.Scalar(), entry.second.Scalar()).second)
+                throw std::runtime_error("chains has duplicate node entries");
+        }
     }
     return s;
 }
@@ -269,6 +283,7 @@ void SaveSettings(const fs::path& dir, const Settings& s) {
         CheckAction(p.action);
         YAML::Node item; item["name"] = p.name; item["action"] = p.action;
         item["node"] = p.node;
+        if (!p.front.empty()) item["front"] = p.front;
         item["folders"] = p.folders; item["suffixes"] = p.suffixes; item["keywords"] = p.keywords;
         item["ips"] = p.ips;
         policies.push_back(item);
@@ -279,6 +294,21 @@ void SaveSettings(const fs::path& dir, const Settings& s) {
         p.folders = s.folders; p.suffixes = s.suffixes; p.keywords = s.keywords; savePolicy(p);
     }
     n["policies"] = policies;
+    if (!s.chains.empty()) {
+        YAML::Node chains(YAML::NodeType::Map);
+        std::vector<std::string> keys;
+        keys.reserve(s.chains.size());
+        for (const auto& [node, front] : s.chains) {
+            if (node.empty() || front.empty() || node.find('\0') != std::string::npos
+                || front.find('\0') != std::string::npos || front.find_first_of("\r\n") != std::string::npos
+                || node == front)
+                throw std::runtime_error("Invalid chain setting");
+            keys.push_back(node);
+        }
+        std::sort(keys.begin(), keys.end());
+        for (const auto& node : keys) chains[node] = s.chains.at(node);
+        n["chains"] = chains;
+    }
     WriteSecret(dir / L"settings.dat", EmitYaml(n));
 }
 using ProxyIndex = std::unordered_map<std::string, YAML::Node>;
@@ -294,6 +324,13 @@ static YAML::Node Proxies(const std::string& body, ProxyIndex* index = nullptr,
     sub::Usage notices;
     for (const auto& node : nodes) {
         CheckMapping(node, "Proxy");
+        for (const auto& field : node) {
+            auto key=field.first.Scalar();
+            std::transform(key.begin(),key.end(),key.begin(),[](unsigned char ch){return (char)tolower(ch);});
+            if ((key=="dialer-proxy" || key=="interface-name" || key=="routing-mark" || key=="name")
+                    && key!=field.first.Scalar())
+                throw std::runtime_error("节点路由字段需要小写：" + key);
+        }
         auto name = Setting(node, "name");
         if (sub::ReadNotice(name, notices)) continue;
         auto type = Setting(node, "type");
@@ -301,12 +338,17 @@ static YAML::Node Proxies(const std::string& body, ProxyIndex* index = nullptr,
         if (name.find_first_not_of(' ') == std::string::npos || name.find_first_of(",\r\n\t") != std::string::npos
             || name == "DIRECT" || name == "REJECT" || name == "REJECT-DROP" || name == "PASS"
             || name == "GLOBAL" || name == "COMPATIBLE" || name == "FolderProxy-Only"
-            || name.rfind("FolderProxy-Policy-", 0) == 0
+            || name.rfind("FolderProxy-Policy-", 0) == 0 || name.rfind("FolderProxy-Route-", 0) == 0
             || !names.emplace(name, node).second) throw std::runtime_error("Invalid or duplicate proxy name");
         static const std::set<std::string> allowed{"vless","vmess","trojan","ss","ssr","socks5","http","hysteria","hysteria2","tuic","wireguard","ssh","snell","mieru","anytls"};
         if (!allowed.count(type)) throw std::runtime_error("Unsupported proxy type: " + type);
-        if (node["dialer-proxy"] || node["interface-name"] || node["routing-mark"])
+        if (node["interface-name"] || node["routing-mark"])
             throw std::runtime_error("Proxy routing overrides are not accepted");
+        if (auto dialer = node["dialer-proxy"]) {
+            if (!dialer.IsScalar() || dialer.Scalar().empty() || dialer.Scalar().find('\0') != std::string::npos
+                || dialer.Scalar().find_first_of("\r\n") != std::string::npos)
+                throw std::runtime_error("dialer-proxy must be a non-empty node name");
+        }
     }
     if (names.empty()) throw std::runtime_error("订阅只包含流量或到期提示，没有可用节点");
     if (usage) {
@@ -323,6 +365,9 @@ static YAML::Node Proxies(const std::string& body, ProxyIndex* index = nullptr,
     }
     if (index) *index = std::move(names);
     return nodes;
+}
+bool NodeContentChanged(const std::string& next, const std::string& old) {
+    return EmitYaml(Proxies(next)) != EmitYaml(Proxies(old));
 }
 std::vector<std::string> NodeNames(const std::string& body) {
     std::vector<std::string> out;
@@ -357,6 +402,9 @@ static void VisitSources(const std::vector<Settings::Source>& sources, Visit vis
         }
     }
 }
+static NodeCatalog::Ref NodeRef(const Settings::Source& source, const YAML::Node& node) {
+    return {node["name"].Scalar(), SourceNodeKey(source, ""), Setting(node,"dialer-proxy")};
+}
 NodeCatalog IndexSources(const std::vector<Settings::Source>& sources) {
     NodeCatalog catalog;
     if (sources.empty()) return catalog;
@@ -364,9 +412,11 @@ NodeCatalog IndexSources(const std::vector<Settings::Source>& sources) {
     catalog.hints.reserve(sources.size());
     VisitSources(sources, [&](size_t i, const YAML::Node& node, const std::string& key) {
         catalog.keys.push_back(key);
+        catalog.refs.emplace(key, NodeRef(sources[i],node));
         catalog.labels.emplace(key, Wide(sources[i].name) + L" / " + Wide(node["name"].Scalar()));
         ++catalog.counts[i];
     }, &catalog.hints);
+    catalog.ResolveLinks();
     return catalog;
 }
 void NodeCatalog::ReplaceSource(size_t slot, const Settings::Source& source) {
@@ -377,7 +427,10 @@ void NodeCatalog::ReplaceSource(size_t slot, const Settings::Source& source) {
     sub::Usage hint;
     auto nodes = Proxies(source.body, nullptr, &hint);
     if (keys.size() - old + nodes.size() > 1024) throw std::runtime_error("新节点与当前来源合计超过 1024 个，请先整理来源");
-    for (size_t i = 0; i < old; ++i) labels.erase(keys[start + i]);
+    for (size_t i = 0; i < old; ++i) {
+        labels.erase(keys[start + i]);
+        refs.erase(keys[start + i]);
+    }
     auto first = keys.begin() + static_cast<std::ptrdiff_t>(start);
     auto position = keys.erase(first, first + static_cast<std::ptrdiff_t>(old));
     std::vector<std::string> replacement;
@@ -387,20 +440,97 @@ void NodeCatalog::ReplaceSource(size_t slot, const Settings::Source& source) {
         auto name = node["name"].Scalar();
         auto key = SourceNodeKey(source, name);
         if (!labels.emplace(key, prefix + Wide(name)).second) throw std::runtime_error("Duplicate merged node name");
+        refs.emplace(key,NodeRef(source,node));
         replacement.push_back(std::move(key));
     }
     keys.insert(position, std::make_move_iterator(replacement.begin()), std::make_move_iterator(replacement.end()));
     counts[slot] = nodes.size();
     hints[slot] = hint;
+    ResolveLinks();
+}
+static void CheckChainCycles(const Links& links) {
+    // A node has at most one upstream. Visit each edge once.
+    std::unordered_map<std::string, unsigned> state;
+    for (const auto& edge : links) {
+        std::vector<std::string> path;
+        for (auto it = links.find(edge.first); it != links.end(); it = links.find(it->second)) {
+            auto& mark = state[it->first];
+            if (mark == 2) break;
+            if (mark == 1) throw std::runtime_error("链路成环，请检查前置节点：" + it->first);
+            mark = 1;
+            path.push_back(it->first);
+        }
+        for (const auto& key : path) state[key] = 2;
+    }
+}
+void NodeCatalog::ResolveLinks() {
+    links.clear();
+    Links local, qualified;
+    auto index = [](Links& map, const std::string& name, const std::string& key) {
+        auto result = map.emplace(name,key);
+        if (!result.second) result.first->second.clear(); // ambiguous
+    };
+    for (const auto& key : keys) {
+        index(local, refs.at(key).local, key);
+        index(qualified, Utf8(labels.at(key)), key);
+    }
+    for (const auto& key : keys) {
+        const auto& ref = refs.at(key);
+        const auto& name = ref.dialer;
+        if (name.empty()) continue;
+        std::string target;
+        auto sibling = refs.find(ref.prefix + name);
+        if (sibling != refs.end() && sibling->second.prefix == ref.prefix) target = sibling->first;
+        else if (qualified.count(name)) target = qualified.at(name);
+        else if (local.count(name)) target = local.at(name);
+        else if (refs.count(name)) target = name;
+        else throw std::runtime_error("找不到前置节点：" + ref.local + " → " + name);
+        if (target.empty()) throw std::runtime_error("前置节点重名，请写「来源名 / 节点名」：" + name);
+        links.emplace(key, target);
+    }
+    CheckChainCycles(links);
 }
 std::string MergeSources(const std::vector<Settings::Source>& sources) {
-    YAML::Node root;
-    VisitSources(sources, [&](size_t, const YAML::Node& original, const std::string& key) {
-        auto proxy = YAML::Clone(original);
-        proxy["name"] = key;
-        root["proxies"].push_back(proxy);
+    NodeCatalog catalog;
+    std::vector<YAML::Node> originals;
+    VisitSources(sources, [&](size_t i, const YAML::Node& node, const std::string& key) {
+        catalog.keys.push_back(key);
+        catalog.refs.emplace(key, NodeRef(sources[i],node));
+        catalog.labels.emplace(key, Wide(sources[i].name + " / " + node["name"].Scalar()));
+        originals.push_back(node);
     });
+    catalog.ResolveLinks();
+    YAML::Node root;
+    for (size_t i = 0; i < originals.size(); ++i) {
+        const auto& key = catalog.keys[i];
+        auto proxy = YAML::Clone(originals[i]);
+        proxy["name"] = key;
+        if (auto it = catalog.links.find(key); it != catalog.links.end()) proxy["dialer-proxy"] = it->second;
+        root["proxies"].push_back(proxy);
+    }
     return EmitYaml(root);
+}
+std::vector<std::string> ProxyPath(const std::string& exitKey, const std::string& choice,
+                                   const std::string& defaultKey, const Links& links) {
+    if (exitKey.empty()) throw std::runtime_error("请先选择出口节点");
+    auto upstream = [&](const std::string& key) {
+        auto it = links.find(key);
+        return it == links.end() || it->second == "DIRECT" ? std::string{} : it->second;
+    };
+    std::string front;
+    if (choice.empty()) front = upstream(exitKey);
+    else if (choice == "inherit") front = upstream(defaultKey);
+    else if (choice.rfind("via:",0) == 0 && choice.size() > 4) front = choice.substr(4);
+    else if (choice != "off") throw std::runtime_error("无效的前置选项，请重新选择");
+    std::vector<std::string> path{exitKey};
+    std::unordered_set<std::string> seen{exitKey};
+    while (!front.empty()) {
+        if (!seen.insert(front).second) throw std::runtime_error("链路成环，请更换前置或出口：" + front);
+        path.push_back(front);
+        front = upstream(front);
+    }
+    std::reverse(path.begin(),path.end());
+    return path;
 }
 void FetchSource(Settings::Source& source) {
     sub::Usage usage;
@@ -572,17 +702,63 @@ std::string MakeConfig(const Settings& s, const std::string& body, const Egress&
     n["profile"]["store-fake-ip"] = false;
     ProxyIndex catalog;
     auto nodes = Proxies(body, &catalog);
-    // Dialer chains are forbidden in Proxies(). Emit only nodes reachable
-    // through our own groups, in selection order, not provider list order.
-    // Reordering or changing unrelated nodes must not restart a running TUN.
-    std::unordered_set<std::string> active;
-    auto useNode = [&](const std::string& name) {
-        auto found = catalog.find(name);
-        if (found == catalog.end()) return false;
-        if (active.insert(name).second) n["proxies"].push_back(found->second);
-        return true;
+    // Emit only nodes reachable through our own groups, in selection order, not
+    // provider list order. A dialer-proxy target is emitted before the node that
+    // dials through it. Reordering or changing unrelated nodes must not restart
+    // a running TUN.
+    std::unordered_map<std::string, std::string> dialers;
+    for (const auto& node : nodes) {
+        auto dialer = node["dialer-proxy"];
+        if (!dialer) continue;
+        const auto name = node["name"].Scalar(), target = dialer.Scalar();
+        if (!catalog.count(target)) throw std::runtime_error("链式代理的前置节点不存在：" + target);
+        if (target == name) throw std::runtime_error("节点不能把自身设为前置代理：" + name);
+        dialers[name] = target;
+    }
+    for (const auto& [node, front] : s.chains) {
+        if (!catalog.count(node)) continue;
+        if (front.empty()) throw std::runtime_error("前置节点为空");
+        if (front == "DIRECT") dialers.erase(node); // explicit single-hop, not an outbound
+        else dialers[node] = front;
+    }
+    CheckChainCycles(dialers);
+    auto emitNode = [&](const std::string& name) {
+        YAML::Node proxy = YAML::Clone(catalog.at(name));
+        if (auto it = dialers.find(name); it != dialers.end()) proxy["dialer-proxy"] = it->second;
+        else proxy.remove("dialer-proxy");
+        return proxy;
     };
-    if (!useNode(s.selected)) throw std::runtime_error("默认节点不可用，请在“订阅与节点”中重新选择");
+    std::unordered_set<std::string> active;
+    std::map<std::pair<std::string,std::string>,std::string> variants;
+    std::vector<YAML::Node> aliases;
+    auto useNode = [&](const std::string& name, const std::string& choice) {
+        auto path = ProxyPath(name,choice,s.selected,dialers);
+        for (const auto& key : path)
+            if (!catalog.count(key)) throw std::runtime_error("链路节点已失效，请重新选择：" + key);
+        for (size_t i = 0; i + 1 < path.size(); ++i)
+            if (active.insert(path[i]).second) n["proxies"].push_back(emitNode(path[i]));
+        const auto front = path.size() > 1 ? path[path.size()-2] : std::string{};
+        const auto base = dialers.find(name);
+        if (front == (base == dialers.end() ? "" : base->second)) {
+            if (active.insert(name).second) n["proxies"].push_back(emitNode(name));
+            return name;
+        }
+        // Never rewrite the shared exit. Only materialize distinct combinations.
+        auto& id = variants[{name,front}];
+        if (id.empty()) {
+            id = "FolderProxy-Route-" + std::to_string(variants.size()) + " " +
+                 (front.empty() ? "单跳" : front) + " → " + name;
+            auto proxy = YAML::Clone(catalog.at(name));
+            proxy["name"] = id;
+            if (front.empty()) proxy.remove("dialer-proxy");
+            else proxy["dialer-proxy"] = front;
+            aliases.push_back(proxy);
+            n["proxies"].push_back(proxy);
+        }
+        return id;
+    };
+    if (!catalog.count(s.selected)) throw std::runtime_error("默认节点不可用，请在“订阅与节点”中重新选择");
+    useNode(s.selected, {});
     YAML::Node group;
     group["name"] = "FolderProxy-Only"; group["type"] = "select";
     group["proxies"].push_back(s.selected);
@@ -620,12 +796,14 @@ std::string MakeConfig(const Settings& s, const std::string& body, const Egress&
         hasDomains |= !p.suffixes.empty() || !p.keywords.empty();
         hasIps |= !p.ips.empty();
         std::string target = p.action == "block" ? "REJECT" : p.action == "direct" ? "DIRECT" : "FolderProxy-Only";
-        if (p.action == "proxy" && !p.node.empty()) {
-            if (!useNode(p.node)) throw std::runtime_error("Policy proxy node is missing: " + p.name + " / " + p.node);
+        if (p.action == "proxy" && (!p.node.empty() || !p.front.empty())) {
+            std::string chosen;
+            try { chosen = useNode(p.node.empty() ? s.selected : p.node, p.front); }
+            catch (const std::runtime_error& e) { throw std::runtime_error("策略「" + p.name + "」：" + e.what()); }
             target = "FolderProxy-Policy-" + std::to_string(policyIndex);
             YAML::Node dedicated;
             dedicated["name"] = target; dedicated["type"] = "select";
-            dedicated["proxies"].push_back(p.node); dedicated["empty-fallback"] = "REJECT";
+            dedicated["proxies"].push_back(chosen); dedicated["empty-fallback"] = "REJECT";
             n["proxy-groups"].push_back(dedicated);
         }
         VisitConditions(p, [&](const std::string& rule, const std::string& parameters) {
@@ -667,7 +845,10 @@ std::string MakeConfig(const Settings& s, const std::string& body, const Egress&
     if (catalogForValidation) {
         catalogForValidation->clear();
         if (active.size() != nodes.size()) {
-            n["proxies"] = nodes;
+            YAML::Node all(YAML::NodeType::Sequence);
+            for (const auto& node : nodes) all.push_back(emitNode(node["name"].Scalar()));
+            for (const auto& alias : aliases) all.push_back(alias);
+            n["proxies"] = all;
             *catalogForValidation = EmitYaml(n);
         }
     }
@@ -805,6 +986,141 @@ static void TestDirectConfig(const fs::path& scratch, bool validateCore, const E
     }
     if (mixed != MakeConfig(s, "proxies:\n" + a + b, network, &catalog) || !catalog.empty())
         throw std::runtime_error("Redundant catalog validation or runtime drift");
+}
+static void TestChains(const fs::path& scratch, bool validateCore, const Egress& network,
+                       const Settings::Source& sourceA, const Settings::Source& sourceB,
+                       const std::string& twoNodes) {
+    auto generate = [&](const Settings& settings,const std::string& body) {
+        return MakeConfig(settings,body,network);
+    };
+    auto reject = [&](const Settings& settings,const std::string& body) {
+        try { generate(settings,body); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("Invalid policy chain was accepted");
+    };
+    auto rejectSources = [](const std::vector<Settings::Source>& list) {
+        try { MergeSources(list); } catch (const std::exception&) { return; }
+        throw std::runtime_error("Invalid source was accepted");
+    };
+    auto chainA = sourceA, chainB = sourceB;
+    chainA.body = "proxies:\n  - {name: Exit, type: socks5, server: 127.0.0.1, port: 20, dialer-proxy: Entry}\n";
+    chainB.body = "proxies:\n  - {name: Entry, type: socks5, server: 127.0.0.1, port: 21}\n";
+    auto chainMerged = MergeSources({chainA, chainB});
+    auto chainKeys = NodeNames(chainMerged);
+    Settings chainSettings; chainSettings.sources = {chainA, chainB}; chainSettings.selected = chainKeys.at(0);
+    auto chainText = generate(chainSettings, chainMerged);
+    auto chainConfig = YAML::Load(chainText);
+    if (chainKeys.size() != 2 || chainKeys[0] != SourceNodeKey(chainA, "Exit")
+        || chainKeys[1] != SourceNodeKey(chainB, "Entry")
+        || NodeNames(chainText) != std::vector<std::string>{chainKeys[1], chainKeys[0]}
+        || chainConfig["proxies"][0]["name"].as<std::string>() != chainKeys[1]
+        || chainConfig["proxies"][1]["name"].as<std::string>() != chainKeys[0]
+        || chainConfig["proxies"][1]["dialer-proxy"].as<std::string>() != chainKeys[1])
+        throw std::runtime_error("Dialer-proxy cross-source resolution and dependency order failed");
+    auto chainIdle = chainA;
+    chainIdle.body = "proxies:\n  - {name: Exit, type: socks5, server: 127.0.0.1, port: 20, dialer-proxy: Entry}\n"
+        "  - {name: Idle, type: socks5, server: 127.0.0.1, port: 22}\n";
+    std::string chainCatalog;
+    auto idleText = MakeConfig(chainSettings, MergeSources({chainIdle, chainB}), network, &chainCatalog);
+    if (NodeNames(idleText) != std::vector<std::string>{chainKeys[1], chainKeys[0]}
+        || NodeNames(chainCatalog) != std::vector<std::string>{SourceNodeKey(chainIdle, "Exit"),
+            SourceNodeKey(chainIdle, "Idle"), SourceNodeKey(chainB, "Entry")})
+        throw std::runtime_error("Dialer-proxy runtime pruning or full catalog validation failed");
+    auto chainChangedB = chainB;
+    chainChangedB.body = "proxies:\n  - {name: Entry, type: socks5, server: 127.0.0.1, port: 23}\n";
+    if (idleText == MakeConfig(chainSettings, MergeSources({chainIdle, chainChangedB}), network))
+        throw std::runtime_error("Dialer-proxy front node changes did not trigger configuration replacement");
+    auto chainLocal = sourceB;
+    chainLocal.body = "proxies:\n  - {name: Exit, type: socks5, dialer-proxy: Entry}\n  - {name: Entry, type: socks5}\n";
+    Settings localSettings; localSettings.selected = SourceNodeKey(chainLocal, "Exit");
+    auto localConfig = YAML::Load(generate(localSettings, MergeSources({chainLocal})));
+    if (localConfig["proxies"][1]["dialer-proxy"].as<std::string>() != SourceNodeKey(chainLocal, "Entry"))
+        throw std::runtime_error("Dialer-proxy same-source local name resolution failed");
+    auto legacyEntry = sourceA; legacyEntry.id = "legacy";
+    legacyEntry.body = "proxies:\n  - {name: Entry, type: socks5}\n";
+    auto localChainSource = chainLocal;
+    localChainSource.body = "proxies:\n  - {name: Exit, type: socks5, dialer-proxy: Entry}\n"
+        "  - {name: Entry, type: socks5}\n";
+    auto legacyMerged = YAML::Load(MergeSources({legacyEntry, localChainSource}));
+    if (legacyMerged["proxies"][1]["dialer-proxy"].as<std::string>() != SourceNodeKey(localChainSource, "Entry"))
+        throw std::runtime_error("Dialer-proxy must prefer the same-source sibling over another source's plain key");
+    Settings uiChain; uiChain.selected = "TestNode"; uiChain.chains["TestNode"] = "SecondNode";
+    auto uiChainText = generate(uiChain, twoNodes);
+    auto uiChainConfig = YAML::Load(uiChainText);
+    if (NodeNames(uiChainText) != std::vector<std::string>{"SecondNode", "TestNode"}
+        || uiChainConfig["proxies"][1]["dialer-proxy"].as<std::string>() != "SecondNode")
+        throw std::runtime_error("UI chain setting did not override the node dialer chain");
+    Settings overrideChain; overrideChain.selected = "Exit"; overrideChain.chains["Exit"] = "New";
+    auto overrideText = generate(overrideChain,
+        "proxies:\n  - {name: Exit, type: socks5, dialer-proxy: Old}\n  - {name: Old, type: socks5}\n"
+        "  - {name: New, type: socks5}\n");
+    auto overrideConfig = YAML::Load(overrideText);
+    if (NodeNames(overrideText) != std::vector<std::string>{"New", "Exit"}
+        || overrideConfig["proxies"][1]["dialer-proxy"].as<std::string>() != "New")
+        throw std::runtime_error("UI chain setting must replace a YAML dialer-proxy without leaking the old front");
+    Settings missingFront; missingFront.selected = "TestNode"; missingFront.chains["TestNode"] = "Missing";
+    try { generate(missingFront, twoNodes); throw std::logic_error("Missing UI front node accepted"); }
+    catch (const std::logic_error&) { throw; }
+    catch (const std::runtime_error&) {}
+    Settings selfFront; selfFront.selected = "TestNode"; selfFront.chains["TestNode"] = "TestNode";
+    try { generate(selfFront, twoNodes); throw std::logic_error("Self UI front node accepted"); }
+    catch (const std::logic_error&) { throw; }
+    catch (const std::runtime_error&) {}
+    auto chainAmbiguous = chainB; chainAmbiguous.id = "source-c";
+    const auto multi = twoNodes +
+        "  - {name: Third, type: socks5, server: 127.0.0.1, port: 11}\n"
+        "  - {name: Idle, type: socks5, server: 127.0.0.1, port: 12}\n";
+    Settings independent=uiChain;
+    for (auto front : {"inherit","via:Third","off","via:Third"}) {
+        Settings::Policy route;
+        route.name="Split "+std::to_string(independent.policies.size());
+        route.action="proxy"; route.node="TestNode"; route.front=front;
+        route.suffixes={"p"+std::to_string(independent.policies.size())+".example"};
+        independent.policies.push_back(route);
+    }
+    independent.policies[1].node.clear(); // default exit, independent first hop
+    std::string full;
+    auto isolated=MakeConfig(independent,multi,network,&full);
+    auto doc=YAML::Load(isolated);
+    auto groupKey=[&](size_t i){return doc["proxy-groups"][i]["proxies"][0].as<std::string>();};
+    Links rendered;
+    for (const auto& node : doc["proxies"]) rendered[node["name"].Scalar()]=Setting(node,"dialer-proxy");
+    if (rendered.size()!=5 || rendered.count("Idle") || rendered.at(groupKey(0))!="SecondNode"
+        || groupKey(0)!=groupKey(1) || rendered.at(groupKey(2))!="Third" || !rendered.at(groupKey(3)).empty()
+        || groupKey(2)!=groupKey(4) || YAML::Load(full)["proxies"].size()!=6)
+        throw std::runtime_error("A per-policy front mutated another exit or was not deduplicated");
+    if (validateCore) { ValidateConfig(scratch,isolated); ValidateConfig(scratch,full); }
+    independent.policies[0].node="SecondNode";
+    reject(independent,multi);
+    independent.policies[0].node="TestNode";
+    independent.policies[0].front="via:Missing";
+    reject(independent,multi);
+    independent.policies[0].front="bad-mode";
+    reject(independent,multi);
+    auto nested=uiChain; nested.chains["SecondNode"]="Missing";
+    reject(nested,multi);
+    nested.chains["SecondNode"]="TestNode";
+    reject(nested,multi);
+    auto disabled=chainSettings;
+    disabled.chains[disabled.selected]="DIRECT";
+    auto single=YAML::Load(generate(disabled,chainMerged));
+    if (single["proxies"].size()!=1 || single["proxies"][0]["dialer-proxy"])
+        throw std::runtime_error("Explicit off did not suppress a provider dialer");
+    rejectSources({chainA, chainB, chainAmbiguous});
+    auto chainMissing = chainA;
+    chainMissing.body = "proxies:\n  - {name: Exit, type: socks5, dialer-proxy: Missing}\n";
+    rejectSources({chainMissing});
+    auto chainCycle = chainA;
+    chainCycle.body = "proxies:\n  - {name: Exit, type: socks5, dialer-proxy: Entry}\n"
+        "  - {name: Entry, type: socks5, dialer-proxy: Exit}\n";
+    rejectSources({chainCycle});
+    auto chainSelf = chainA;
+    chainSelf.body = "proxies:\n  - {name: Exit, type: socks5, dialer-proxy: Exit}\n";
+    rejectSources({chainSelf});
+    rejectSources({sourceA, sourceA});
+    auto invalidSource = sourceB; invalidSource.body = "proxies: []"; rejectSources({sourceA, invalidSource});
+    invalidSource = sourceB; invalidSource.kind = "invalid"; rejectSources({invalidSource});
+    if (validateCore) ValidateConfig(scratch, chainText);
 }
 void SelfTest(const fs::path& scratch, bool validateCore) {
     TestFileUpdates(scratch);
@@ -1024,6 +1340,8 @@ void SelfTest(const fs::path& scratch, bool validateCore) {
     roundTrip.policies = {ipAllow, sourcePolicy}; roundTrip.policies[1].ips = ipProxy.ips;
     roundTrip.defaultAction = "proxy"; roundTrip.connectionLogging = true; roundTrip.ipv6Enabled = true;
     roundTrip.fakeIpExclusions = expectedExclusions;
+    roundTrip.chains = {{mergedNames[0], mergedNames[1]}};
+    roundTrip.policies[1].front = "off";
     TestLanPermit();
     roundTrip.lan = ParseLanLink("192.0.2.10 192.0.2.11");
     if (!ParseSettings(YAML::Load("selected: TestNode")).lan.empty() || !ParseLanLink("").empty())
@@ -1040,15 +1358,10 @@ void SelfTest(const fs::path& scratch, bool validateCore) {
     if (restored.lan.local != "192.0.2.10" || restored.lan.remote != "192.0.2.11")
         throw std::runtime_error("LAN link persistence failed");
     if (restoredBody != merged || !restored.ipv6Enabled || restored.fakeIpExclusions != expectedExclusions
+        || restored.chains != roundTrip.chains || restored.policies.at(1).front != "off"
         || generate(restored, restoredBody) != generate(roundTrip, merged))
         throw std::runtime_error("Encrypted source/node/IP policy persistence test failed");
-    auto rejectSources = [](const std::vector<Settings::Source>& list) {
-        try { MergeSources(list); } catch (const std::exception&) { return; }
-        throw std::runtime_error("Invalid source was accepted");
-    };
-    rejectSources({sourceA, sourceA});
-    auto invalidSource = sourceB; invalidSource.body = "proxies: []"; rejectSources({sourceA, invalidSource});
-    invalidSource = sourceB; invalidSource.kind = "invalid"; rejectSources({invalidSource});
+    TestChains(scratch,validateCore,network,sourceA,sourceB,twoNodes);
     mergedSettings.policies[0].node = "[removed] TestNode"; reject(mergedSettings, merged);
     auto bad = s; bad.selected = "Missing"; reject(bad, body);
     bad = s; bad.policies[0].folders = {"relative\\app"}; reject(bad, body);
@@ -1076,6 +1389,7 @@ void SelfTest(const fs::path& scratch, bool validateCore) {
                          "sources: [{kind: file, refresh-minutes: 5}]", "sources: [{kind: https, refresh-minutes: 4}]",
                          "sources: [{kind: https, refresh-minutes: 4294967301}]", "sources: [{usage: {total: -1}}]",
                          "sources: [{updated-at: null}]", "sources: [{usage: {upload: 10, upload: 40}}]",
+                         "chains: [bad]", "chains: {a: ''}", "chains: {'': b}",
                          "policies: [{action: proxy, node: [TestNode]}]"}) {
         try { ParseSettings(YAML::Load(invalid)); }
         catch (const std::runtime_error&) { continue; }
@@ -1088,6 +1402,16 @@ void SelfTest(const fs::path& scratch, bool validateCore) {
     reject(s, "proxies: [{name: TestNode, type: socks5, type: direct}]");
     reject(s, "proxies: [{name: TestNode, type: socks5, <<: {dialer-proxy: DIRECT}}]");
     reject(s, "proxies: [{name: TestNode, type: socks5, dialer-proxy: DIRECT}]");
+    reject(s, "proxies: [{name: TestNode, type: socks5, dialer-proxy: ''}]");
+    reject(s, "proxies: [{name: TestNode, type: socks5, dialer-proxy: [TestNode]}]");
+    reject(s, "proxies: [{name: TestNode, type: socks5, Dialer-Proxy: DIRECT}]");
+    {
+        Settings self; self.selected = "Loop";
+        reject(self, "proxies: [{name: Loop, type: socks5, dialer-proxy: Loop}]");
+        Settings cycle; cycle.selected = "First";
+        reject(cycle, "proxies:\n  - {name: First, type: socks5, dialer-proxy: Second}\n"
+            "  - {name: Second, type: socks5, dialer-proxy: First}");
+    }
     reject(s, "proxies: []");
     // Prove the subscription cannot import its own DIRECT rules, listeners or TUN settings.
     auto injected = body + "mixed-port: 65530\nrules: [MATCH,DIRECT]\nexternal-controller: 0.0.0.0:9090\n";

@@ -11,7 +11,7 @@
 #include <memory>
 #include <unordered_map>
 
-static HWND mainWindow{}, nodeCombo{}, defaultActionCombo{}, connectionLogCheck{}, ipv6Check{}, sourceList{};
+static HWND mainWindow{}, nodeCombo{}, chainCombo{}, routeSearch{}, defaultActionCombo{}, connectionLogCheck{}, ipv6Check{}, sourceList{};
 static HWND btnRefresh{}, btnSources{}, btnSave{}, btnInstall{}, btnRecover{}, btnLogs{}, btnRemove{};
 static HWND btnUpdateOne{}, intervalCombo{};
 static HWND btnFakeIp{}, btnLan{};
@@ -41,6 +41,8 @@ static std::vector<std::string> fakeIpExclusions;
 static std::string legacySubscription;
 static std::string defaultAction{"direct"};
 static std::unordered_map<HWND, std::vector<std::string>> nodeChoices;
+static std::unordered_map<HWND, std::vector<std::string>> chainChoices;
+static Links nodeChains, effectiveLinks;
 static std::vector<HWND> actions;
 static int currentDpi = 96;
 static int activeTab = 0;   // 0=分流策略, 1=订阅与节点, 2=服务与保护, 3=连接日志
@@ -65,8 +67,9 @@ static constexpr wchar_t SettingsClass[] = L"FolderProxySettings";
 
 enum {ID_REFRESH=101, ID_ADD_FOLDER, ID_SAVE, ID_INSTALL, ID_REMOVE, ID_RECOVER, ID_LOGS, ID_SOURCES,
       ID_UPDATE_ONE, ID_INTERVAL,
+      ID_DEFAULT_NODE=161, ID_CHAIN_FRONT, ID_ROUTE_SEARCH,
       ID_POLICY_ADD=301, ID_POLICY_EDIT, ID_POLICY_DELETE, ID_POLICY_UP, ID_POLICY_DOWN,
-      ID_POLICY_EDITOR_SAVE=401, ID_POLICY_EDITOR_CANCEL, ID_POLICY_EDITOR_PICK,
+      ID_POLICY_EDITOR_SAVE=401, ID_POLICY_EDITOR_CANCEL, ID_POLICY_EDITOR_PICK, ID_EDITOR_NODE, ID_EDITOR_CHAIN,
       ID_IPV6_TOGGLE=501, ID_FAKE_IP, ID_LAN_LINK,
       ID_LOG_SEARCH=601, ID_LOG_FILTER, ID_LOG_PAUSE, ID_LOG_REFRESH, ID_LOG_CLEAR, ID_LOG_OPEN,
       ID_LOG_CLEAR_VIEW=610, ID_LOG_SHOW_ALL, ID_LOG_CLEAR_DISK,
@@ -112,7 +115,7 @@ static bool ShowUsageSummary() {
 }
 
 static void ApplyFontsToControls() {
-    for (HWND h : {nodeCombo, intervalCombo, defaultActionCombo, policyList, sourceList, logList, logSearchEdit, logFilterCombo}) {
+    for (HWND h : {nodeCombo, chainCombo, routeSearch, intervalCombo, defaultActionCombo, policyList, sourceList, logList, logSearchEdit, logFilterCombo}) {
         if (h) SendMessageW(h, WM_SETFONT, (WPARAM)fonts.body, TRUE);
     }
     for (HWND h : {btnRefresh, btnSources, btnUpdateOne, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
@@ -122,7 +125,7 @@ static void ApplyFontsToControls() {
     for (HWND h : {connectionLogCheck, ipv6Check}) {
         if (h) ui::UpdateToggleStyle(h, fonts.subtitle, currentDpi);
     }
-    for (HWND cb : {nodeCombo, defaultActionCombo, logFilterCombo, intervalCombo})
+    for (HWND cb : {nodeCombo, chainCombo, defaultActionCombo, logFilterCombo, intervalCombo})
         if (cb) ui::StyleCombo(cb, currentDpi);
     if (policyList) ui::SetListViewRowHeight(policyList, S(34));
     if (sourceList) ui::SetListViewRowHeight(sourceList, S(32));
@@ -179,7 +182,7 @@ static void UpdateTabVisibility() {
         for (HWND h : list) if (h) ShowWindow(h, vis ? SW_SHOW : SW_HIDE);
     };
     show({policyList, defaultActionCombo, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown}, activeTab == 0);
-    show({sourceList, btnSources, btnRefresh, nodeCombo}, activeTab == 1);
+    show({sourceList, btnSources, btnRefresh, nodeCombo, chainCombo, routeSearch}, activeTab == 1);
     show({btnUpdateOne, intervalCombo}, activeTab == 1 && selectedSource >= 0 && sources[selectedSource].kind == "https");
     show({btnInstall, btnRecover, btnLogs, btnRemove, btnFakeIp, btnLan, connectionLogCheck, ipv6Check}, activeTab == 2);
     show({logList, logSearchEdit, logFilterCombo, btnLogPause, btnLogRefresh, btnLogClear, btnLogOpen}, activeTab == 3);
@@ -192,7 +195,7 @@ static void ResizePolicyColumns() {
     int wIdx    = S(44);
     int wName   = S(132);
     int wAction = S(72);
-    int wNode   = S(156);
+    int wNode   = std::clamp(totalW * 31 / 100, S(170), S(330));
     int wCond   = max(S(140), totalW - wIdx - wName - wAction - wNode);
     ListView_SetColumnWidth(policyList, 0, wIdx);
     ListView_SetColumnWidth(policyList, 1, wName);
@@ -265,7 +268,7 @@ static void UpdateLayout(int clientW, int clientH) {
     layout.policyFrame = {contentX + P, tbY + tbH + S(12), contentX + contentW - P, layout.fallbackBar.top - S(10)};
 
     // Tab 1: Sources & Default Node
-    int cardNodeH = S(76);
+    int cardNodeH = S(120);
     int cardGap = S(12);
     layout.cardDefaultNode = {contentX, bodyBottom - cardNodeH, contentX + contentW, bodyBottom};
     int usageBottom = layout.cardDefaultNode.top - cardGap;
@@ -349,8 +352,12 @@ static void UpdateLayout(int clientW, int clientH) {
     int ctrlRight = layout.cardUsage.right - P;
     move(btnUpdateOne, ctrlRight - S(88), layout.cardUsage.top + S(15), S(88), S(32));
     move(intervalCombo, ctrlRight - S(220), comboY(intervalCombo, layout.cardUsage.top + S(31)), S(122), S(340));
-    int nodeX = contentX + P + S(187);
-    move(nodeCombo, nodeX, comboY(nodeCombo, layout.cardDefaultNode.top + S(38)), ctrlRight - nodeX, S(260));
+    const int left = contentX + P, split = (left + ctrlRight) / 2;
+    const int midY = layout.cardDefaultNode.top + S(62);
+    move(routeSearch,ctrlRight-S(126),layout.cardDefaultNode.top+S(14),S(120),S(19));
+    move(chainCombo, left, comboY(chainCombo, midY), split - S(18) - left, S(320));
+    move(nodeCombo, split + S(18), comboY(nodeCombo, midY), ctrlRight - split - S(18), S(320));
+    for (auto box : {chainCombo,nodeCombo}) SendMessageW(box, CB_SETDROPPEDWIDTH, S(430), 0);
 
     // Tab 2 controls
     int togW = S(104), togH = S(28);
@@ -457,6 +464,8 @@ static void DrawNavIcon(Gdiplus::Graphics& g, int index, float x, float y, float
         g.DrawLine(&pen, x + sz * 0.30f, y + sz * 0.70f, x + sz * 0.54f, y + sz * 0.70f);
     }
 }
+
+static void DrawPath(HDC dc, int x, int y, int width, HWND out, HWND front);
 
 static void PaintMainWindow(HWND hwnd, HDC printTarget = nullptr) {
     PAINTSTRUCT ps{};
@@ -606,9 +615,15 @@ static void PaintMainWindow(HWND hwnd, HDC printTarget = nullptr) {
                 selected ? &sourceStates[selectedSource] : nullptr, selected && selectedSource == updatingSource);
 
             ui::DrawCard(g, layout.cardDefaultNode, currentDpi);
-            ui::DrawSectionTitle(mem, g, fonts.section, sx, layout.cardDefaultNode.top + S(17), L"默认出口节点", currentDpi);
-            ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, sx, layout.cardDefaultNode.top + S(42),
-                           L"通用 DNS 与跟随默认的策略", currentDpi, S(182));
+            int y = layout.cardDefaultNode.top;
+            ui::DrawInputFrame(g,{layout.cardDefaultNode.right-S(152),y+S(9),
+                layout.cardDefaultNode.right-S(18),y+S(37)},routeSearch,currentDpi);
+            int split = (layout.cardDefaultNode.left + layout.cardDefaultNode.right) / 2;
+            ui::DrawSectionTitle(mem,g,fonts.section,sx,y+S(14),L"前置节点",currentDpi);
+            ui::DrawTextAt(mem,fonts.subtitle,ui::kTextMuted,sx+S(87),y+S(16),L"可选",currentDpi);
+            ui::DrawSectionTitle(mem,g,fonts.section,split+S(18),y+S(14),L"默认出口",currentDpi);
+            ui::DrawTextAt(mem,fonts.section,ui::kAccent,split-S(9),y+S(52),L"→",currentDpi);
+            DrawPath(mem,sx,y+S(88),layout.cardDefaultNode.right-S(18)-sx,nodeCombo,chainCombo);
         } else if (activeTab == 2) {
             ui::DrawTextAt(mem, fonts.pageTitle, ui::kTextPrimary, cx, layout.pageHeader.top, L"服务与保护", currentDpi);
             ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, cx, layout.pageHeader.top + S(31),
@@ -744,7 +759,20 @@ static std::vector<std::string> Lines(HWND control) {
     }
     return out;
 }
+static HWND RouteSearch(HWND parent,HINSTANCE instance) {
+    HWND search=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,
+        0,0,1,1,parent,(HMENU)(INT_PTR)ID_ROUTE_SEARCH,instance,nullptr);
+    SendMessageW(search,WM_SETFONT,(WPARAM)fonts.body,TRUE);
+    SendMessageW(search,EM_SETCUEBANNER,TRUE,(LPARAM)L"筛选来源或节点…");
+    SendMessageW(search,EM_SETLIMITTEXT,100,0);
+    return search;
+}
+static bool MatchNode(const std::wstring& label,const std::wstring& query) {
+    return query.empty() || FindNLSStringEx(LOCALE_NAME_USER_DEFAULT,FIND_FROMSTART|NORM_IGNORECASE,
+        label.c_str(),-1,query.c_str(),-1,nullptr,nullptr,nullptr,0)>=0;
+}
 static void PopulateNodes(HWND combo, const std::string& selected, bool allowDefault = false) {
+    auto filter = Text(GetDlgItem(GetParent(combo),ID_ROUTE_SEARCH));
     SendMessageW(combo, CB_RESETCONTENT, 0, 0);
     auto& choices = nodeChoices[combo]; choices.clear();
     int choose = -1;
@@ -756,6 +784,7 @@ static void PopulateNodes(HWND combo, const std::string& selected, bool allowDef
     }
     for (const auto& name : nodeCatalog.keys) {
         const auto& label = nodeCatalog.labels.at(name);
+        if (name!=selected && !MatchNode(label,filter)) continue;
         int index = (int)SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)label.c_str());
         if (index < 0) continue;
         choices.push_back(name);
@@ -773,6 +802,83 @@ static std::string ChosenNode(HWND combo) {
     const auto& choices = nodeChoices[combo];
     return index >= 0 && index < (int)choices.size() ? choices[index] : "";
 }
+static void PopulateChainNodes(HWND combo, const std::string& target, const std::string& selected) {
+    const bool visible = (GetWindowLongPtrW(combo,GWL_STYLE) & WS_VISIBLE) != 0;
+    if (visible) SendMessageW(combo, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    auto& choices = chainChoices[combo];
+    choices.clear();
+    int choose = -1;
+    auto add = [&](const std::string& key,const std::wstring& label) {
+        const int idx = (int)SendMessageW(combo,CB_ADDSTRING,0,(LPARAM)label.c_str());
+        if (idx < 0) return;
+        choices.push_back(key);
+        if (key == selected) choose = idx;
+    };
+    const bool policy = combo != chainCombo;
+    if (policy) add("inherit",L"跟随默认前置");
+    add("",policy ? L"使用出口自身设置" : nodeCatalog.links.count(target) ? L"使用来源链路" : L"节点原配置 · 无前置");
+    add("off",L"关闭前置 · 仅用出口");
+    auto filter=Text(GetDlgItem(GetParent(combo),ID_ROUTE_SEARCH));
+    for (const auto& key : nodeCatalog.keys) {
+        const auto& label=nodeCatalog.labels.at(key);
+        if (key != target && (selected=="via:"+key || MatchNode(label,filter))) add("via:"+key,label);
+    }
+    if (choose < 0 && !selected.empty()) {
+        const auto key = selected.rfind("via:",0)==0 ? selected.substr(4) : selected;
+        add(selected, nodeCatalog.Label(key)+(key == target ? L"（与出口相同）" : L"（已失效）"));
+        if (choose >= 0) SendMessageW(combo, CB_SETITEMDATA, choose, 1);
+    }
+    SendMessageW(combo, CB_SETCURSEL, choose, 0);
+    if (visible) SendMessageW(combo, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(combo,nullptr,TRUE);
+}
+static std::string ChosenChain(HWND combo) {
+    int index = (int)SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    const auto& choices = chainChoices[combo];
+    return index >= 0 && index < (int)choices.size() ? choices[index] : "";
+}
+static void UpdateLinks() {
+    effectiveLinks = nodeCatalog.links;
+    for (const auto& entry : nodeChains) effectiveLinks[entry.first] = entry.second;
+    InvalidateRect(mainWindow,&layout.cardDefaultNode,FALSE);
+}
+static void SyncChainCombo(const std::string& node) {
+    if (!chainCombo) return;
+    auto it = nodeChains.find(node);
+    PopulateChainNodes(chainCombo,node,it == nodeChains.end() ? "" : it->second == "DIRECT" ? "off" : "via:"+it->second);
+    UpdateLinks();
+}
+static void StoreChainChoice() {
+    const auto node = ChosenNode(nodeCombo);
+    if (node.empty()) return;
+    const auto choice = ChosenChain(chainCombo);
+    if (choice.empty()) nodeChains.erase(node);
+    else nodeChains[node] = choice == "off" ? "DIRECT" : choice.substr(4);
+    UpdateLinks();
+}
+static std::wstring PathText(std::string target, const std::string& choice, bool compact = false) {
+    auto base = ChosenNode(nodeCombo);
+    if (target.empty()) target = base;
+    auto path = ProxyPath(target,choice,base,effectiveLinks);
+    std::wstring text;
+    for (const auto& key : path) {
+        if (!nodeCatalog.labels.count(key)) throw std::runtime_error("节点已失效：" + key);
+        if (!text.empty()) text += L"  →  ";
+        text += compact ? Wide(nodeCatalog.refs.at(key).local) : nodeCatalog.Label(key);
+    }
+    return compact ? text : std::to_wstring(path.size()) + L" 跳   ·   " + text;
+}
+static void DrawPath(HDC dc, int x, int y, int width, HWND out, HWND front) {
+    std::wstring text;
+    auto color = ui::kAccentDark;
+    try {
+        if (nodeCatalog.keys.empty()) { color=ui::kTextMuted; text=L"导入节点后，可在这里组合默认链路"; }
+        else if (!IsWindowEnabled(out) && out != nodeCombo) { color=ui::kTextMuted; text=L"直连与拦截不经过代理节点"; }
+        else text=PathText(ChosenNode(out),out==nodeCombo ? "" : ChosenChain(front));
+    } catch (const std::exception& e) { color=RGB(180,57,31); text=DisplayText(e.what()); }
+    ui::DrawTextAt(dc,fonts.label,color,x,y,text,currentDpi,width);
+}
 static Settings Gather() {
     Settings s; s.subscription = legacySubscription; s.selected = ChosenNode(nodeCombo);
     int fallback = (int)SendMessageW(defaultActionCombo, CB_GETCURSEL, 0, 0);
@@ -782,6 +888,8 @@ static Settings Gather() {
     s.ipv6Enabled = ipv6Check && SendMessageW(ipv6Check, BM_GETCHECK, 0, 0) == BST_CHECKED;
     s.fakeIpExclusions = fakeIpExclusions;
     s.lan = lanLink;
+    for (const auto& [node, front] : nodeChains)
+        if (nodeCatalog.labels.count(node) && !front.empty()) s.chains[node] = front;
     s.sources = sources; s.policies = policies;
     if (!sources.empty()) {
         s.subscription.clear();
@@ -890,8 +998,12 @@ static void RefreshPolicies(int selection = -1) {
         const auto& p = policies[i];
         SetCell(policyList, (int)i, 1, Wide(p.name));
         SetCell(policyList, (int)i, 2, ActionLabel(p.action));
-        SetCell(policyList, (int)i, 3, p.action != "proxy" ? L"—" : p.node.empty() ? L"默认节点"
-            : nodeCatalog.Label(p.node) + (nodeCatalog.labels.count(p.node) ? L"" : L"（已不存在）"));
+        std::wstring path=L"—";
+        if (p.action=="proxy") {
+            try { path=PathText(p.node,p.front,true); }
+            catch (const std::exception& ex) { path=L"待修复 · "+DisplayText(ex.what()); }
+        }
+        SetCell(policyList,(int)i,3,path);
         SetCell(policyList, (int)i, 4, FormatPolicyConditions(p));
     }
     if (selection >= 0 && selection < (int)policies.size()) {
@@ -959,10 +1071,12 @@ static void SetSources(Settings& settings, bool fromDisk = false) {
     lastLogPath.clear();
     RefreshSourceList(selection);
     PopulateNodes(nodeCombo, settings.selected);
+    SyncChainCombo(ChosenNode(nodeCombo));
     RefreshPolicies();
 }
 static void Fill() {
     auto s = ReadSettings(profile);
+    nodeChains = s.chains;
     legacySubscription = s.subscription;
     defaultAction = s.defaultAction;
     fakeIpExclusions = s.fakeIpExclusions;
@@ -1110,13 +1224,14 @@ static void BeginSourceUpdate(int index, bool automatic) {
 static void FinishSourceUpdate() {
     if (updatingSource < 0 || !pendingSource.valid() || !IsWindowEnabled(mainWindow) || policyDragging
         || SendMessageW(nodeCombo, CB_GETDROPPEDSTATE, 0, 0)
+        || SendMessageW(chainCombo, CB_GETDROPPEDSTATE, 0, 0)
         || pendingSource.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
     KillTimer(mainWindow, 2);
     const int index = updatingSource;
     std::wstring failure;
     try {
         auto result = pendingSource.get();
-        const bool nodesChanged = result.catalog.keys != nodeCatalog.keys;
+        const bool nodesChanged = result.catalog.keys != nodeCatalog.keys || result.catalog.links != nodeCatalog.links;
         sources[index] = std::move(result.source);
         nodeCatalog = std::move(result.catalog);
         if (nodesChanged) {
@@ -1124,6 +1239,7 @@ static void FinishSourceUpdate() {
             // drafts may have changed since the timer fired.
             auto chosen = ChosenNode(nodeCombo);
             PopulateNodes(nodeCombo, chosen);
+            SyncChainCombo(chosen);
             RefreshPolicies(ListView_GetNextItem(policyList, -1, LVNI_SELECTED));
             RefreshSourceSummary();
             lastLogPath.clear();
@@ -1178,7 +1294,7 @@ static std::wstring PickFolder(HWND owner) {
 // ============================================================================
 struct PolicyEditor {
     Settings::Policy value;
-    HWND name{}, action{}, node{}, table{}, type{}, input{}, add{};
+    HWND name{}, action{}, node{}, chain{}, table{}, type{}, input{}, add{};
     RECT cardBasic{}, nameBox{}, cardCond{}, tableFrame{}, inputBox{};
     struct Condition { int type; std::string value; };
     std::vector<Condition> conditions;
@@ -1216,12 +1332,12 @@ static void StoreConditionInput(PolicyEditor& e) {
     e.conditions.insert(position, std::make_move_iterator(added.begin()), std::make_move_iterator(added.end()));
     ResetConditionInput(e); RefreshConditions(e);
 }
-static void PaintPolicyEditor(HWND hwnd, PolicyEditor& e) {
+static void PaintPolicyEditor(HWND hwnd, PolicyEditor& e, HDC printTarget=nullptr) {
     PAINTSTRUCT ps{};
-    HDC hdc = BeginPaint(hwnd, &ps);
+    HDC hdc = printTarget ? printTarget : BeginPaint(hwnd, &ps);
     RECT client{}; GetClientRect(hwnd, &client);
     int w = client.right - client.left, h = client.bottom - client.top;
-    if (w <= 0 || h <= 0) { EndPaint(hwnd, &ps); return; }
+    if (w <= 0 || h <= 0) { if (!printTarget) EndPaint(hwnd, &ps); return; }
 
     HDC mem = CreateCompatibleDC(hdc);
     HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
@@ -1236,13 +1352,18 @@ static void PaintPolicyEditor(HWND hwnd, PolicyEditor& e) {
 
         // Card 1: Basic Info
         ui::DrawCard(g, e.cardBasic, currentDpi);
+        ui::DrawInputFrame(g,{e.cardBasic.right-S(203),e.cardBasic.top+S(9),e.cardBasic.right-S(18),
+            e.cardBasic.top+S(37)},GetDlgItem(hwnd,ID_ROUTE_SEARCH),currentDpi);
         int x1 = e.cardBasic.left + S(18);
         ui::DrawSectionTitle(mem, g, fonts.section, x1, e.cardBasic.top + S(14), L"基础设置", currentDpi);
         ui::DrawTextAt(mem, fonts.label, ui::kTextLabel, x1, e.cardBasic.top + S(42), L"策略名称", currentDpi);
         ui::DrawTextAt(mem, fonts.label, ui::kTextLabel, e.cardBasic.left + S(456), e.cardBasic.top + S(42), L"分流动作", currentDpi);
         ui::DrawInputFrame(g, e.nameBox, e.name, currentDpi);
-        ui::DrawTextAt(mem, fonts.label, ui::kTextLabel, x1, e.cardBasic.top + S(106), L"专属代理节点", currentDpi);
-        ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, x1 + S(96), e.cardBasic.top + S(106), L"仅动作为“代理”时生效", currentDpi);
+        ui::DrawTextAt(mem, fonts.label, ui::kTextLabel, x1, e.cardBasic.top + S(107), L"前置节点", currentDpi);
+        ui::DrawTextAt(mem, fonts.subtitle, ui::kTextMuted, x1 + S(76), e.cardBasic.top + S(108), L"仅对此策略生效", currentDpi);
+        ui::DrawTextAt(mem, fonts.label, ui::kTextLabel, x1 + S(340), e.cardBasic.top + S(107), L"最终出口", currentDpi);
+        ui::DrawTextAt(mem, fonts.section, ui::kAccent, x1 + S(313), e.cardBasic.top + S(136), L"→", currentDpi);
+        DrawPath(mem,x1,e.cardBasic.top+S(172),S(644),e.node,e.chain);
 
         // Card 2: Conditions
         ui::DrawCard(g, e.cardCond, currentDpi);
@@ -1259,7 +1380,7 @@ static void PaintPolicyEditor(HWND hwnd, PolicyEditor& e) {
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
-    EndPaint(hwnd, &ps);
+    if (!printTarget) EndPaint(hwnd, &ps);
 }
 static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* e = reinterpret_cast<PolicyEditor*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -1276,9 +1397,9 @@ static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)appIconSmall);
 
         int M = S(18), P = S(18), W = S(716);
-        e->cardBasic = {M, S(16), W - M, S(188)};
+        e->cardBasic = {M, S(16), W - M, S(220)};
         e->nameBox   = {M + P, e->cardBasic.top + S(63), e->cardBasic.left + S(442), e->cardBasic.top + S(97)};
-        e->cardCond  = {M, e->cardBasic.bottom + S(14), W - M, S(570)};
+        e->cardCond  = {M, e->cardBasic.bottom + S(14), W - M, e->cardBasic.bottom + S(14) + S(368)};
         e->tableFrame = {M + P, e->cardCond.top + S(46), W - M - P, e->cardCond.top + S(218)};
         e->inputBox  = {M + P, e->cardCond.top + S(264), W - M - P, e->cardCond.top + S(334)};
 
@@ -1307,10 +1428,21 @@ static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         for (const auto* label : {L"代理", L"直连", L"拦截"}) SendMessageW(e->action, CB_ADDSTRING, 0, (LPARAM)label);
         SendMessageW(e->action, CB_SETCURSEL, e->value.action == "direct" ? 1 : e->value.action == "block" ? 2 : 0, 0);
 
-        e->node = makeCombo(CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0,
-                            M + P, e->cardBasic.top + S(128), (e->cardBasic.right - e->cardBasic.left) - P * 2, S(260));
+        auto search=RouteSearch(hwnd,instance);
+        MoveWindow(search,W-M-P-S(177),e->cardBasic.top+S(14),S(169),S(19),FALSE);
+        ShowWindow(search,SW_SHOWNA);
+        EnableWindow(search,SendMessageW(e->action, CB_GETCURSEL, 0, 0)==0);
+        e->node = makeCombo(CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, ID_EDITOR_NODE,
+                            M + P + S(340), e->cardBasic.top + S(132), S(304), S(280));
         PopulateNodes(e->node, e->value.node, true);
         EnableWindow(e->node, SendMessageW(e->action, CB_GETCURSEL, 0, 0) == 0);
+        e->chain = makeCombo(CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, ID_EDITOR_CHAIN,
+                             M + P, e->cardBasic.top + S(132), S(304), S(280));
+        for (auto combo : {e->node,e->chain}) SendMessageW(combo,CB_SETDROPPEDWIDTH,S(420),0);
+        const auto initialNode = ChosenNode(e->node);
+        const auto initialTarget = initialNode.empty() ? ChosenNode(nodeCombo) : initialNode;
+        PopulateChainNodes(e->chain, initialTarget, e->value.front);
+        EnableWindow(e->chain, SendMessageW(e->action, CB_GETCURSEL, 0, 0) == 0);
 
         // Card 2 top-right buttons
         HWND bDel = ui::CreateFluentButton(hwnd, instance, L"删除条件", ID_CONDITION_DELETE, ui::BtnKind::Danger, ui::kCard, fonts.button, currentDpi);
@@ -1420,7 +1552,31 @@ static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         try {
             switch (LOWORD(wp)) {
             case ID_EDITOR_ACTION:
-                if (HIWORD(wp) == CBN_SELCHANGE) EnableWindow(e->node, SendMessageW(e->action, CB_GETCURSEL, 0, 0) == 0);
+                if (HIWORD(wp) == CBN_SELCHANGE) {
+                    const bool proxy = SendMessageW(e->action, CB_GETCURSEL, 0, 0) == 0;
+                    EnableWindow(e->node, proxy);
+                    EnableWindow(e->chain, proxy);
+                    EnableWindow(GetDlgItem(hwnd,ID_ROUTE_SEARCH),proxy);
+                    InvalidateRect(hwnd,&e->cardBasic,FALSE);
+                }
+                break;
+            case ID_ROUTE_SEARCH:
+                if (HIWORD(wp)==EN_CHANGE && e->node && e->chain) {
+                    auto key=ChosenNode(e->node);
+                    PopulateNodes(e->node,key,true);
+                    PopulateChainNodes(e->chain,key.empty()?ChosenNode(nodeCombo):key,ChosenChain(e->chain));
+                }
+                break;
+            case ID_EDITOR_NODE:
+                if (HIWORD(wp) == CBN_SELCHANGE) {
+                    const auto node = ChosenNode(e->node);
+                    const auto target = node.empty() ? ChosenNode(nodeCombo) : node;
+                    PopulateChainNodes(e->chain, target, ChosenChain(e->chain));
+                    InvalidateRect(hwnd,&e->cardBasic,FALSE);
+                }
+                break;
+            case ID_EDITOR_CHAIN:
+                if (HIWORD(wp)==CBN_SELCHANGE) InvalidateRect(hwnd,&e->cardBasic,FALSE);
                 break;
             case ID_POLICY_EDITOR_PICK: {
                 auto folder = PickFolder(hwnd);
@@ -1452,8 +1608,11 @@ static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                 if (action == 0) {
                     int node = (int)SendMessageW(e->node, CB_GETCURSEL, 0, 0);
                     if (node < 0 || SendMessageW(e->node, CB_GETITEMDATA, node, 0) == 1)
-                        throw std::runtime_error("Select an available dedicated node; refresh the subscription first if needed");
+                        throw std::runtime_error("请先选择有效出口节点");
                     value.node = ChosenNode(e->node);
+                    if (SendMessageW(e->chain,CB_GETCURSEL,0,0)==CB_ERR) throw std::runtime_error("请选择有效前置选项");
+                    value.front = ChosenChain(e->chain);
+                    PathText(value.node,value.front);
                 }
                 for (const auto& c : e->conditions)
                     (c.type == 0 ? value.folders : c.type == 1 ? value.suffixes : c.type == 2 ? value.keywords : value.ips).push_back(c.value);
@@ -1469,15 +1628,16 @@ static LRESULT CALLBACK PolicyEditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
-static void EditPolicy(int index) {
+static void RenderPreview(const fs::path& output,const wchar_t* name,HWND window=mainWindow,PolicyEditor* editor=nullptr);
+static void EditPolicy(int index, const fs::path* testOutput=nullptr) {
     PolicyEditor editor;
     if (index >= 0) editor.value = policies[index];
-    else { editor.value.name = Utf8(L"新配置"); editor.value.action = "proxy"; editor.value.node = ChosenNode(nodeCombo); }
+    else { editor.value.name = Utf8(L"新配置"); editor.value.action = "proxy"; editor.value.front = "inherit"; }
     auto instance = (HINSTANCE)GetWindowLongPtrW(mainWindow, GWLP_HINSTANCE);
     WNDCLASSW cls{}; cls.lpfnWndProc = PolicyEditorProc; cls.hInstance = instance;
     cls.lpszClassName = L"FolderProxyPolicyEditor"; cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     cls.hbrBackground = brushCanvas; RegisterClassW(&cls);
-    RECT bounds{0, 0, S(716), S(636)}, owner{}; GetWindowRect(mainWindow, &owner);
+    RECT bounds{0, 0, S(716), S(668)}, owner{}; GetWindowRect(mainWindow, &owner);
     DWORD style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     AdjustWindowRectExForDpi(&bounds, style, FALSE, WS_EX_DLGMODALFRAME, currentDpi);
     int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
@@ -1487,6 +1647,24 @@ static void EditPolicy(int index) {
     HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME, cls.lpszClassName, index < 0 ? L"新增分流策略" : L"编辑分流策略", style,
         x, y, width, height, mainWindow, nullptr, instance, &editor);
     if (!window) throw std::runtime_error("Cannot create policy editor");
+    if (testOutput) {
+        RenderPreview(*testOutput,L"policy-editor.png",window,&editor);
+        SetWindowTextW(GetDlgItem(window,ID_ROUTE_SEARCH),L"线路 5");
+        if (ChosenNode(editor.node)!=editor.value.node || ChosenChain(editor.chain)!="inherit")
+            throw std::runtime_error("Filtering changed the policy draft");
+        auto& choices=chainChoices.at(editor.chain);
+        auto it=std::find(choices.begin(),choices.end(),"via:线路 5");
+        if (it==choices.end()) throw std::runtime_error("Policy front search failed");
+        SendMessageW(editor.chain,CB_SETCURSEL,it-choices.begin(),0);
+        SendMessageW(window,WM_COMMAND,MAKEWPARAM(ID_EDITOR_CHAIN,CBN_SELCHANGE),(LPARAM)editor.chain);
+        RenderPreview(*testOutput,L"policy-filter.png",window,&editor);
+        SendMessageW(window,WM_COMMAND,ID_POLICY_EDITOR_SAVE,0);
+        nodeChoices.erase(editor.node);
+        chainChoices.erase(editor.chain);
+        if (!editor.accepted || editor.value.front!="via:线路 5" || Gather().chains.at("线路 1")!="[two] 线路 3")
+            throw std::runtime_error("Policy save did not isolate its front");
+        return;
+    }
     EnableWindow(mainWindow, FALSE); ShowWindow(window, SW_SHOW); SetFocus(editor.name);
     MSG message{};
     while (IsWindow(window) && GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -1494,6 +1672,7 @@ static void EditPolicy(int index) {
     }
     EnableWindow(mainWindow, TRUE); SetForegroundWindow(mainWindow);
     nodeChoices.erase(editor.node);
+    chainChoices.erase(editor.chain);
     if (editor.accepted) {
         if (index < 0) { index = (int)policies.size(); policies.push_back(std::move(editor.value)); }
         else policies[index] = std::move(editor.value);
@@ -2302,6 +2481,19 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             case ID_INTERVAL:
                 if (HIWORD(wp) == CBN_SELENDOK) ChangeInterval();
                 break;
+            case ID_ROUTE_SEARCH:
+                if (HIWORD(wp)==EN_CHANGE && nodeCombo && chainCombo) {
+                    auto key=ChosenNode(nodeCombo);
+                    PopulateNodes(nodeCombo,key);
+                    SyncChainCombo(key);
+                }
+                break;
+            case ID_DEFAULT_NODE:
+                if (HIWORD(wp) == CBN_SELCHANGE) { SyncChainCombo(ChosenNode(nodeCombo)); RefreshPolicies(); }
+                break;
+            case ID_CHAIN_FRONT:
+                if (HIWORD(wp) == CBN_SELCHANGE) { StoreChainChoice(); RefreshPolicies(); }
+                break;
             case ID_UPDATE_ONE: BeginSourceUpdate(selectedSource, false); break;
             case ID_REFRESH: Save(true); break;
             case ID_SAVE: Save(false); break;
@@ -2333,31 +2525,32 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 // Draw our own hidden preview into an offscreen bitmap; never read the desktop.
 // PNGs are opt-in, while the normal UI test still exercises the drawing paths.
-static void RenderPreview(const fs::path& output, const wchar_t* name) {
+static void RenderPreview(const fs::path& output, const wchar_t* name, HWND window, PolicyEditor* editor) {
     RECT client{};
-    GetClientRect(mainWindow, &client);
-    HDC dc = GetDC(mainWindow);
+    GetClientRect(window, &client);
+    HDC dc = GetDC(window);
     HDC mem = CreateCompatibleDC(dc);
     HBITMAP frame = CreateCompatibleBitmap(dc, client.right, client.bottom);
-    ReleaseDC(mainWindow, dc);
+    ReleaseDC(window, dc);
     if (!mem || !frame) {
         if (mem) DeleteDC(mem);
         if (frame) DeleteObject(frame);
         throw std::runtime_error("Cannot allocate preview surface");
     }
     auto old = SelectObject(mem, frame);
-    PaintMainWindow(mainWindow, mem);
-    for (HWND h = GetWindow(mainWindow, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+    if (editor) PaintPolicyEditor(window,*editor,mem);
+    else PaintMainWindow(window, mem);
+    for (HWND h = GetWindow(window, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
         if (!(GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE)) continue;
         RECT r{}; GetWindowRect(h, &r);
-        MapWindowPoints(nullptr, mainWindow, (POINT*)&r, 2);
+        MapWindowPoints(nullptr, window, (POINT*)&r, 2);
         int saved = SaveDC(mem);
         IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
         SetViewportOrgEx(mem, r.left, r.top, nullptr);
         SendMessageW(h, WM_PRINT, (WPARAM)mem, PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
         RestoreDC(mem, saved);
     }
-    bool ok = GetPixel(mem, 1, 1) != CLR_INVALID && GetPixel(mem, 1, 1) != GetPixel(mem, client.right - 2, 1);
+    bool ok = GetPixel(mem, 1, 1) != CLR_INVALID && (editor || GetPixel(mem, 1, 1) != GetPixel(mem, client.right - 2, 1));
     SelectObject(mem, old);
     DeleteDC(mem);
     if (!output.empty()) {
@@ -2401,6 +2594,42 @@ static void TestPreviewControls(const fs::path& output) {
     if (ChosenNode(nodeCombo) != sample.selected || ListView_GetItemCount(policyList) != 3
         || ListView_GetItemCount(sourceList) != 4) throw std::runtime_error("Preview source and policy controls failed");
     auto visible = [](HWND h) { return (GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0; };
+    {
+        wchar_t first[64]{};
+        SendMessageW(chainCombo, CB_GETLBTEXT, 0, (LPARAM)first);
+        if ((int)SendMessageW(chainCombo, CB_GETCOUNT, 0, 0) != (int)nodeCatalog.keys.size()+1
+            || wcscmp(first, L"节点原配置 · 无前置") != 0)
+            throw std::runtime_error("Chain front selector population failed");
+        SendMessageW(chainCombo, CB_SETCURSEL, 2, 0);
+        SendMessageW(mainWindow, WM_COMMAND, MAKEWPARAM(ID_CHAIN_FRONT, CBN_SELCHANGE), (LPARAM)chainCombo);
+        if (Gather().chains.at(sample.selected) != "线路 2")
+            throw std::runtime_error("Chain front selection was not stored for the default node");
+        SendMessageW(chainCombo, CB_SETCURSEL, 0, 0);
+        SendMessageW(mainWindow, WM_COMMAND, MAKEWPARAM(ID_CHAIN_FRONT, CBN_SELCHANGE), (LPARAM)chainCombo);
+        if (Gather().chains.count(sample.selected))
+            throw std::runtime_error("Clearing the chain front did not remove the setting");
+        nodeChains["线路 1"] = "已删除的前置";
+        SyncChainCombo("线路 1");
+        const int missing = (int)SendMessageW(chainCombo, CB_GETCURSEL, 0, 0);
+        if (missing < 0 || SendMessageW(chainCombo, CB_GETITEMDATA, missing, 0) != 1)
+            throw std::runtime_error("Missing chain front was silently dropped");
+        nodeChains.erase("线路 1");
+        SyncChainCombo("线路 1");
+        nodeChains["线路 1"]="[two] 线路 3";
+        SyncChainCombo("线路 1");
+        policies[1].front="inherit";
+        RefreshPolicies();
+        if (PathText(policies[1].node,policies[1].front,true)!=L"线路 3  →  线路 1" ||
+            PathText(policies[1].node,"off",true)!=L"线路 1" ||
+            PathText(policies[1].node,"via:线路 5",true)!=L"线路 5  →  线路 1")
+            throw std::runtime_error("Policy chain preview isolation failed");
+        SetWindowTextW(routeSearch,L"本地线路");
+        if (ChosenNode(nodeCombo)!=sample.selected || ChosenChain(chainCombo)!="via:[two] 线路 3"
+            || SendMessageW(nodeCombo,CB_GETCOUNT,0,0)!=4)
+            throw std::runtime_error("Filtering changed the default proxy");
+        SetWindowTextW(routeSearch,L"");
+        EditPolicy(1,&output);
+    }
     const std::string logs =
         "time=\"08:00:20\" msg=\"[TCP] client --> example.net:443 match Match using DIRECT\"\n"
         "time=\"08:00:23\" msg=\"[TCP] client --> example.org:443 match Match using FolderProxy-Only[[file] 线路 1]\"\n"
@@ -2412,6 +2641,7 @@ static void TestPreviewControls(const fs::path& output) {
         SelectTab(page);
         if (visible(policyList) != (page == 0) || visible(sourceList) != (page == 1)
             || visible(intervalCombo) != (page == 1) || visible(btnUpdateOne) != (page == 1)
+            || visible(chainCombo) != (page == 1) || visible(routeSearch) != (page == 1)
             || visible(btnInstall) != (page == 2) || visible(logList) != (page == 3))
             throw std::runtime_error("Preview tab controls overlap");
         if (ShowUsageSummary() != (page != 1)) throw std::runtime_error("Sidebar usage visibility mismatch");
@@ -2510,6 +2740,7 @@ static void TestPreviewControls(const fs::path& output) {
         || wcscmp(count, L"20") != 0 || selectedSource != 1 || Text(intervalCombo) != L"每 42 分钟")
         throw std::runtime_error("Node refresh lost the missing draft node or selected source");
     SendMessageW(nodeCombo, CB_SETCURSEL, 0, 0);
+    SendMessageW(mainWindow,WM_COMMAND,MAKEWPARAM(ID_DEFAULT_NODE,CBN_SELCHANGE),(LPARAM)nodeCombo);
     interval(360);
     choose(0);
     interval(0);
@@ -2521,7 +2752,7 @@ static void TestPreviewControls(const fs::path& output) {
     if (sourceStates[1].retry.failures != 1 || sources[1].updatedAt != now - 3600 || FindDueSource(now + 240) != -1)
         throw std::runtime_error("Failed auto refresh did not retain the snapshot or defer retry");
     interval(60);
-    RECT compact{0, 0, S(780), S(620)};
+    RECT compact{0, 0, S(780), S(660)};
     AdjustWindowRectExForDpi(&compact, (DWORD)GetWindowLongPtrW(mainWindow, GWL_STYLE), FALSE, 0, currentDpi);
     SetWindowPos(mainWindow, nullptr, 0, 0, compact.right - compact.left, compact.bottom - compact.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     if (layout.sourceFrame.bottom - layout.sourceFrame.top < S(120) || layout.cardUsage.bottom >= layout.cardDefaultNode.top)
@@ -2658,7 +2889,7 @@ static int Gui(HINSTANCE instance, const fs::path& preview = {}, bool test = fal
     SetWindowTheme(policyList, L"Explorer", nullptr);
     ListView_SetExtendedListViewStyle(policyList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
     {
-        const wchar_t* titles[5] = {L"#", L"策略名称", L"动作", L"专属节点", L"匹配条件"};
+        const wchar_t* titles[5] = {L"#", L"策略名称", L"动作", L"代理链路  ·  前置 → 出口", L"匹配条件"};
         for (int i = 0; i < 5; ++i) {
             LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
             col.fmt = (i == 0 || i == 2) ? LVCFMT_CENTER : LVCFMT_LEFT;
@@ -2707,8 +2938,12 @@ static int Gui(HINSTANCE instance, const fs::path& preview = {}, bool test = fal
     SetWindowTheme(intervalCombo, L"Explorer", nullptr);
     SendMessageW(intervalCombo, CB_SETMINVISIBLE, 12, 0);
     nodeCombo  = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                                 0, 0, 10, 10, mainWindow, nullptr, instance, nullptr);
+                                 0, 0, 10, 10, mainWindow, (HMENU)(INT_PTR)ID_DEFAULT_NODE, instance, nullptr);
     SetWindowTheme(nodeCombo, L"Explorer", nullptr);
+    chainCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                                 0, 0, 10, 10, mainWindow, (HMENU)(INT_PTR)ID_CHAIN_FRONT, instance, nullptr);
+    SetWindowTheme(chainCombo, L"Explorer", nullptr);
+    routeSearch=RouteSearch(mainWindow,instance);
 
     // Tab 2: Service & Protection
     btnInstall = ui::CreateFluentButton(mainWindow, instance, L"安装并启用", ID_INSTALL, ui::BtnKind::Success, ui::kCard, fonts.button, currentDpi);
@@ -2746,7 +2981,7 @@ static int Gui(HINSTANCE instance, const fs::path& preview = {}, bool test = fal
     }
 
     actions = {btnRefresh, btnSources, btnUpdateOne, intervalCombo, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
-               btnSave, btnInstall, btnRecover, btnLogs, btnRemove, btnFakeIp, btnLan, policyList, sourceList, nodeCombo, defaultActionCombo, connectionLogCheck, ipv6Check};
+               btnSave, btnInstall, btnRecover, btnLogs, btnRemove, btnFakeIp, btnLan, policyList, sourceList, nodeCombo, chainCombo, routeSearch, defaultActionCombo, connectionLogCheck, ipv6Check};
 
     ApplyFontsToControls();
     UpdateTabVisibility();
@@ -2758,7 +2993,7 @@ static int Gui(HINSTANCE instance, const fs::path& preview = {}, bool test = fal
     if (sources.empty()) SelectTab(1);
     if (previewMode) {
         for (HWND h : actions) EnableWindow(h, FALSE);
-        for (HWND h : {btnSources, sourceList, nodeCombo, policyList, defaultActionCombo, connectionLogCheck, ipv6Check, btnFakeIp, btnLan, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
+        for (HWND h : {btnSources, sourceList, nodeCombo, chainCombo, routeSearch, policyList, defaultActionCombo, connectionLogCheck, ipv6Check, btnFakeIp, btnLan, btnPolicyAdd, btnPolicyEdit, btnPolicyDelete, btnPolicyUp, btnPolicyDown,
                        logSearchEdit, logFilterCombo, btnLogPause, btnLogRefresh, btnLogClear, btnLogOpen, logList}) EnableWindow(h, TRUE);
         SetWindowTextW(mainWindow, L"FolderProxy · 界面预览（不会修改系统）");
         SyncSourceControls();
@@ -2791,6 +3026,7 @@ static int Gui(HINSTANCE instance, const fs::path& preview = {}, bool test = fal
     ui::ButtonRegistry().clear();
     ui::ToggleRegistry().clear();
     nodeChoices.clear();
+    chainChoices.clear();
     fonts.Destroy();
     if (appIconBig) { DestroyIcon(appIconBig); appIconBig = nullptr; }
     if (appIconSmall) { DestroyIcon(appIconSmall); appIconSmall = nullptr; }
@@ -2807,6 +3043,11 @@ static int Gui(HINSTANCE instance, const fs::path& preview = {}, bool test = fal
 static void TestLogViewer(const fs::path& scratch) {
     NodeCatalog catalog;
     catalog.labels.emplace("[id] Node", L"来源 / Node");
+    catalog.labels.emplace("[a] entry",L"入口 / entry");
+    logview::Kind kind{};
+    if (logview::FormatOutbound("FolderProxy-Policy-1[FolderProxy-Route-2 [a] entry → [id] Node]",catalog,kind)
+            !=L"代理 · 入口 / entry → 来源 / Node" || kind!=logview::Kind::Proxy)
+        throw std::runtime_error("Route log lost the front or exit source");
     const auto proxy = logview::ParseCoreLine(
         R"(time="2026-12-19T10:02:03Z" level=info msg="[TCP] 127.0.0.1:1234 --> example.org:443 match DomainSuffix/example.org using FolderProxy-Only[[id] Node]")", catalog);
     if (proxy.time != L"10:02:03" || !proxy.isConnection || proxy.kind != logview::Kind::Proxy
@@ -2855,7 +3096,8 @@ static void RunSelfTests(const fs::path& report, bool core) {
         "PASS: encrypted settings round trip, size limits, failed refresh, locked-file rollback and successful multi-file commit.\n"
         "PASS: 5 simulated service update paths including failed restart, registration rollback and retained recovery files.\n"
         "PASS: log parsing, Unicode, incomplete records, tail boundaries, rotation, newest-first limit and view offsets.\n";
-    if (core) results += "PASS: Mihomo -t accepted 9 synthetic configurations and rejected 1 invalid case (no TUN or service startup).\n";
+    results += "PASS: independent fronts, explicit off, inheritance, alias deduplication, cycle rejection and cross-source refresh rollback.\n";
+    if (core) results += "PASS: Mihomo -t accepted runtime and full chain catalogs and rejected an invalid case (no TUN or service startup).\n";
     WriteFile(report, results);
 }
 int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int) {
@@ -2889,7 +3131,8 @@ int WINAPI wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE, _In_ PWSTR, _In
             TempDirectory scratch(report.parent_path());
             try { Gui(instance, scratch.path(), true, count == 4 ? fs::path(argv[3]) : fs::path{}); }
             catch (const std::exception& e) { WriteFile(report, std::string("FAIL: ") + e.what() + "\n"); throw; }
-            WriteFile(report, "PASS: isolated hidden preview, source selection, 4 pages, 7 log filters, search, clear/restore and close.\n"
+            WriteFile(report, "PASS: default and per-policy paths, node search, isolated policy editor and save.\n"
+                "PASS: isolated hidden preview, source selection, 4 pages, 7 log filters, search, clear/restore and close.\n"
                 "PASS: quota rendering, compact/150%/200% layouts, preset/custom intervals, local opt-out, draft isolation and retry.\n");
         }
         else if (count == 3 && wcscmp(argv[1],L"--compile-profile")==0) CompileProfile(fs::path(argv[2]),PhysicalEgress());

@@ -98,6 +98,15 @@ func runCore(op C.int, buf unsafe.Pointer, size C.int, fd C.int) (ret *C.char) {
 	if op == 8 {
 		return C.CString(records.encode(string(C.GoBytes(buf, size))))
 	}
+	if op == 11 {
+		handle, _ := strconv.ParseUint(string(C.GoBytes(buf, size)), 10, 64)
+		if handle == 0 {
+			portalNetwork.Store(nil)
+		} else {
+			portalNetwork.Store(&wifiLink{handle: handle, pending: fd == 1})
+		}
+		return C.CString("")
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	data := C.GoBytes(buf, size)

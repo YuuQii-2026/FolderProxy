@@ -60,7 +60,7 @@ func TestLoopback(t *testing.T) {
 	M.SetHomeDir(t.TempDir())
 	directPort, proxyPort := endpoint(false), endpoint(true)
 	p := profile{Default: "REJECT", Sources: []source{{"source", []node{{"name": "local", "type": "http", "server": "127.0.0.1", "port": proxyPort}}, "测试"}},
-		Rules: []rule{{"PROCESS-NAME", "demo.proxy", "source/local"}, {"PROCESS-NAME", "demo.direct", "DIRECT"}}}
+		Rules: []rule{{"PROCESS-NAME", "demo.proxy", "source/local", ""}, {"PROCESS-NAME", "demo.direct", "DIRECT", ""}}}
 	labels := map[string]string{}
 	b, e := compile(p, labels)
 	if e != nil {
@@ -124,7 +124,7 @@ func TestLoopback(t *testing.T) {
 	}
 	// Reproduce the action offered by a proxy log entry. A changed network
 	// interface must be rejected; the subsequent rules-only switch is live.
-	p.Rules = append([]rule{{"PROCESS-NAME", "demo.proxy", "DIRECT"}}, p.Rules...)
+	p.Rules = append([]rule{{"PROCESS-NAME", "demo.proxy", "DIRECT", ""}}, p.Rules...)
 	updated := map[string]string{}
 	raw, err := compile(p, updated)
 	if err != nil {

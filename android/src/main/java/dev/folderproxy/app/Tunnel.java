@@ -16,6 +16,7 @@ public final class Tunnel extends VpnService {
     static final String STOP="stop";
     static final ExecutorService worker=Executors.newSingleThreadExecutor();
     private boolean ended;
+    private PortalWifi wifi;
     private final Handler main=new Handler(Looper.getMainLooper());
 
     // Only Control in this process reads these fields. The activity receives
@@ -102,6 +103,7 @@ public final class Tunnel extends VpnService {
                 if (!failure.isEmpty()) {finish(failure);return;}
                 since=SystemClock.elapsedRealtime();
                 revision=profile.revision;
+                wifi=new PortalWifi(getSystemService(android.net.ConnectivityManager.class),main);
                 status("分流运行中 · "+profile.rules.size()+" 条策略");
                 publish(ON);
             });
@@ -112,6 +114,7 @@ public final class Tunnel extends VpnService {
     private void finish(String why) {
         if (ended) return;
         ended=true;
+        if(wifi!=null)wifi.close();
         error=why;
         publish(STOPPING);
         worker.execute(()->{

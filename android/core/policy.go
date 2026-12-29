@@ -19,11 +19,13 @@ type source struct {
 	Nodes []node
 	Label string
 }
-type rule struct{ Kind, Value, Out string }
+type rule struct{ Kind, Value, Out, Front string }
 type profile struct {
 	Sources []source
 	Rules   []rule
 	Default string
+	Portal  string
+	Front   string
 }
 
 var (
@@ -55,10 +57,17 @@ func extract(data []byte) ([]byte, error) {
 		}
 		for key := range n {
 			switch strings.ToLower(key) {
-			case "dialer-proxy", "interface-name", "routing-mark", "certificate", "private-key", "ca", "ca-str", "client-cert", "client-key", "ech-opts-file":
-				return nil, errors.New("不支持包含外部文件、接口或链式代理的节点")
+			case "dialer-proxy":
+				if key != "dialer-proxy" {
+					return nil, errors.New("前置字段应为 dialer-proxy")
+				}
+			case "interface-name", "routing-mark", "certificate", "private-key", "ca", "ca-str", "client-cert", "client-key", "ech-opts-file":
+				return nil, errors.New("不支持包含外部文件或接口设置的节点")
 			}
 		}
+	}
+	if _, err := indexRoutes([]source{{ID: "local", Nodes: doc.Proxies}}); err != nil {
+		return nil, err
 	}
 	return json.Marshal(doc.Proxies)
 }
@@ -97,19 +106,17 @@ func condition(r rule) (string, error) {
 }
 
 func compile(p profile, labels map[string]string) ([]byte, error) {
-	nodes := map[string]node{}
-	sources := map[string]string{}
-	for _, source := range p.Sources {
-		sources[source.ID] = source.Label
-		for _, n := range source.Nodes {
-			nodes[source.ID+"/"+fmt.Sprint(n["name"])] = n
-		}
+	routes, err := indexRoutes(p.Sources)
+	if err != nil {
+		return nil, err
 	}
-	selected := map[string]string{}
-	proxies := []node{}
+	routes.labels = labels
+	if err = routes.setDefault(p.Default, p.Front); err != nil {
+		return nil, err
+	}
 	rules := []string{}
 	// A second rule rejects UDP if the selected node doesn't support it.
-	for _, r := range append(p.Rules, rule{Kind: "MATCH", Out: p.Default}) {
+	for _, r := range append(p.Rules, rule{Kind: "MATCH", Out: p.Default, Front: p.Front}) {
 		prefix := "MATCH,"
 		if r.Kind != "MATCH" {
 			var err error
@@ -126,25 +133,11 @@ func compile(p profile, labels map[string]string) ([]byte, error) {
 			rules = append(rules, prefix+r.Out+suffix)
 			continue
 		}
-		n, ok := nodes[r.Out]
-		if !ok {
-			return nil, errors.New("所选节点已失效，请先更换默认出口或策略节点")
+		alias, err := routes.use(r.Out, r.Front)
+		if err != nil {
+			return nil, err
 		}
-		if selected[r.Out] == "" {
-			alias := fmt.Sprintf("FP%d", len(proxies)+1)
-			if labels != nil {
-				id, name, _ := strings.Cut(r.Out, "/")
-				labels[alias] = nodeLabel(name, sources[id])
-			}
-			cp := node{}
-			for k, v := range n {
-				cp[k] = v
-			}
-			cp["name"] = alias
-			selected[r.Out] = alias
-			proxies = append(proxies, cp)
-		}
-		rules = append(rules, prefix+selected[r.Out]+suffix, prefix+"REJECT"+suffix)
+		rules = append(rules, prefix+alias+suffix, prefix+"REJECT"+suffix)
 	}
 	return yaml.Marshal(node{
 		"mode": "rule", "log-level": "silent", "ipv6": false, "find-process-mode": "strict",
@@ -154,7 +147,7 @@ func compile(p profile, labels map[string]string) ([]byte, error) {
 			"nameserver":         []string{"https://223.5.5.5/dns-query", "https://1.1.1.1/dns-query"}},
 		"tun": node{"enable": true, "stack": "gvisor", "mtu": 1500, "auto-route": false,
 			"auto-detect-interface": false, "dns-hijack": []string{"any:53", "tcp://any:53"}},
-		"proxies": proxies, "rules": rules,
+		"proxies": routes.proxies, "rules": rules,
 	})
 }
 
@@ -171,5 +164,6 @@ func parse(data []byte, labels map[string]string) (*config.Config, error) {
 	if e != nil {
 		return nil, errors.New("内核无法加载配置，请检查节点协议与参数")
 	}
+	cfg.Proxies["DIRECT"] = &portalDirect{Proxy: cfg.Proxies["DIRECT"], keyword: strings.ToLower(p.Portal)}
 	return cfg, nil
 }
